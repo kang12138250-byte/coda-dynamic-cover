@@ -1937,7 +1937,7 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
     static BOOL lastOnRecommendPage = YES;
     NSString *pageTitle = CDCDetectPageTitle(window, window);
     if (pageTitle) {
-        lastOnRecommendPage = [pageTitle isEqualToString:@"推荐"];
+        lastOnRecommendPage = [pageTitle isEqualToString:@"探索"];
     } else if (onRecommendPage) {
         lastOnRecommendPage = YES;
     }
@@ -2058,7 +2058,7 @@ static void CDCSetupCustomEntry(void) {
         attach();
     }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), attach);
-    WriteLog(@"[入口] 自定义入口已就绪: 推荐页右上角液态玻璃按钮 + 长按 3 秒备用");
+    WriteLog(@"[入口] 自定义入口已就绪: 探索页右上角液态玻璃按钮 + 长按 3 秒备用");
 }
 
 // rebuild trigger 2026-12-25
