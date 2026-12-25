@@ -1843,8 +1843,8 @@ static void CDCShowEntryMenu(void) {
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(__unused UIAlertAction *action) {
             NSString *log = [NSString stringWithContentsOfFile:LogFilePath() encoding:NSUTF8StringEncoding error:nil] ?: @"暂无日志";
-            if (log.length > 2000) {
-                log = [log substringFromIndex:log.length - 2000];
+            if (log.length > 6000) {
+                log = [log substringFromIndex:log.length - 6000];
             }
             UIAlertController *logAlert = [UIAlertController alertControllerWithTitle:@"CodaCoverLog"
                                                                               message:log
@@ -1974,6 +1974,38 @@ static NSString *CDCSelectedPageTitle(UIWindow *window) {
     return nil;
 }
 
+static void CDCCollectAccessibilityTitles(id element, NSMutableArray *out, NSMutableSet *seen, int depth) {
+    if (!element || depth > 30 || [seen containsObject:element]) return;
+    [seen addObject:element];
+    NSArray *titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的", @"排行榜"];
+    NSString *label = nil;
+    CGRect frame = CGRectZero;
+    UIAccessibilityTraits traits = UIAccessibilityTraitNone;
+    @try {
+        if ([element respondsToSelector:@selector(accessibilityLabel)]) label = [element accessibilityLabel];
+        if ([element respondsToSelector:@selector(accessibilityFrame)]) frame = [element accessibilityFrame];
+        if ([element respondsToSelector:@selector(accessibilityTraits)]) traits = [element accessibilityTraits];
+    } @catch (__unused NSException *e) {}
+    if (label.length > 0) {
+        for (NSString *t in titles) {
+            if ([label containsString:t]) {
+                [out addObject:[NSString stringWithFormat:@"%@|%@|%llu", label, NSStringFromCGRect(frame), (unsigned long long)traits]];
+                break;
+            }
+        }
+    }
+    @try {
+        NSArray *elements = nil;
+        if ([element respondsToSelector:@selector(accessibilityElements)]) elements = [element accessibilityElements];
+        for (id child in elements) CDCCollectAccessibilityTitles(child, out, seen, depth + 1);
+    } @catch (__unused NSException *e) {}
+    if ([element isKindOfClass:[UIView class]]) {
+        for (UIView *sub in ((UIView *)element).subviews) {
+            CDCCollectAccessibilityTitles(sub, out, seen, depth + 1);
+        }
+    }
+}
+
 @implementation CDCFixedEntryHelper
 - (void)cdc_tapped {
     CDCShowEntryMenu();
@@ -2078,12 +2110,11 @@ static NSString *CDCSelectedPageTitle(UIWindow *window) {
     }
     [window bringSubviewToFront:self.button];
     static NSInteger tickCount = 0;
-    if ((tickCount++ % 20) == 0) {
-        WriteLog(@"[入口诊断] tick window=%@ frame=%@ hidden=%d onRecommend=%d",
-                 NSStringFromClass([window class]),
-                 NSStringFromCGRect(self.button.frame),
-                 self.button.hidden ? 1 : 0,
-                 onRecommendPage ? 1 : 0);
+    if ((tickCount++ % 10) == 0) {
+        NSMutableArray *axTitles = [NSMutableArray array];
+        CDCCollectAccessibilityTitles(window, axTitles, [NSMutableSet set], 0);
+        WriteLog(@"[入口诊断] page=%@ ax=%@", pageTitle ?: @"(nil)",
+                 axTitles.count ? [axTitles componentsJoinedByString:@"; "] : @"(none)");
     }
 }
 @end
