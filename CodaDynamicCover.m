@@ -1908,17 +1908,39 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     if (!self.button) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
-        [btn setTitle:@"动" forState:UIControlStateNormal];
+        [btn setTitle:@"动态" forState:UIControlStateNormal];
         [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-        btn.backgroundColor = [UIColor colorWithRed:0.88 green:0.18 blue:0.20 alpha:0.92];
-        btn.layer.cornerRadius = 18;
-        btn.layer.shadowColor = [UIColor blackColor].CGColor;
-        btn.layer.shadowOpacity = 0.25;
-        btn.layer.shadowRadius = 6;
-        btn.layer.shadowOffset = CGSizeMake(0, 2);
+        btn.backgroundColor = [UIColor clearColor];
+        btn.layer.cornerRadius = 22;
+        btn.clipsToBounds = YES;
+        btn.layer.borderWidth = 0.5;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
         btn.accessibilityLabel = @"动态封面入口";
         [btn addTarget:self action:@selector(cdc_tapped) forControlEvents:UIControlEventTouchUpInside];
+
+        UIVisualEffect *glassEffect = nil;
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        if (glassClass) {
+            glassEffect = [[glassClass alloc] init];
+            @try {
+                [glassEffect setValue:@YES forKey:@"interactive"];
+            } @catch (__unused NSException *e) {}
+        } else {
+            glassEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+        }
+        UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glassEffect];
+        glassView.translatesAutoresizingMaskIntoConstraints = NO;
+        glassView.userInteractionEnabled = NO;
+        glassView.layer.cornerRadius = 22;
+        glassView.clipsToBounds = YES;
+        [btn insertSubview:glassView atIndex:0];
+        [NSLayoutConstraint activateConstraints:@[
+            [glassView.topAnchor constraintEqualToAnchor:btn.topAnchor],
+            [glassView.bottomAnchor constraintEqualToAnchor:btn.bottomAnchor],
+            [glassView.leadingAnchor constraintEqualToAnchor:btn.leadingAnchor],
+            [glassView.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor]
+        ]];
         self.button = btn;
     }
     if (self.button.superview != window) {
@@ -1927,8 +1949,8 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
         [NSLayoutConstraint activateConstraints:@[
             [self.button.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:6],
             [self.button.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-16],
-            [self.button.widthAnchor constraintEqualToConstant:36],
-            [self.button.heightAnchor constraintEqualToConstant:36]
+            [self.button.widthAnchor constraintEqualToConstant:72],
+            [self.button.heightAnchor constraintEqualToConstant:44]
         ]];
     }
     self.button.hidden = NO;
@@ -1967,5 +1989,5 @@ static void CDCSetupCustomEntry(void) {
         attach();
     }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), attach);
-    WriteLog(@"[入口] 自定义入口已就绪: 推荐页右上角固定按钮 + 长按 3 秒备用");
+    WriteLog(@"[入口] 自定义入口已就绪: 推荐页右上角液态玻璃按钮 + 长按 3 秒备用");
 }
