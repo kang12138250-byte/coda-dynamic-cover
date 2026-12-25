@@ -1886,7 +1886,7 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     return NO;
 }
 
-static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
+static void CDCCollectPageTitles(UIView *view, UIWindow *window, NSMutableArray *out) {
     static NSArray<NSString *> *titles = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -1901,17 +1901,35 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
         }
         if (text.length > 0 && [titles containsObject:text] && !sub.hidden && sub.alpha > 0.05) {
             CGRect frame = [sub convertRect:sub.bounds toView:window];
-            if (frame.origin.y > window.safeAreaInsets.top - 10.0 &&
-                frame.origin.y < window.bounds.size.height * 0.45 &&
-                frame.origin.x < window.bounds.size.width * 0.65 &&
-                frame.size.height > 18.0) {
-                return text;
+            BOOL onScreen = CGRectIntersectsRect(frame, window.bounds) &&
+                            frame.origin.x > -10.0 &&
+                            frame.origin.x < window.bounds.size.width * 0.65 &&
+                            frame.origin.y > window.safeAreaInsets.top - 10.0 &&
+                            frame.origin.y < window.bounds.size.height * 0.45 &&
+                            frame.size.height > 18.0 &&
+                            frame.size.width > 20.0;
+            if (onScreen) {
+                [out addObject:@{@"title": text, @"frame": [NSValue valueWithCGRect:frame]}];
             }
         }
-        NSString *found = CDCDetectPageTitle(sub, window);
-        if (found) return found;
+        CDCCollectPageTitles(sub, window, out);
     }
-    return nil;
+}
+
+static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
+    NSMutableArray *candidates = [NSMutableArray array];
+    CDCCollectPageTitles(view, window, candidates);
+    if (candidates.count == 0) return nil;
+    // TabView keeps every page in the hierarchy; the visible page title is
+    // the largest one nearest the top-left on screen.
+    NSDictionary *best = nil;
+    CGFloat bestScore = -1;
+    for (NSDictionary *c in candidates) {
+        CGRect f = [c[@"frame"] CGRectValue];
+        CGFloat score = f.size.height * 1000.0 - f.origin.y - f.origin.x;
+        if (score > bestScore) { bestScore = score; best = c; }
+    }
+    return best[@"title"];
 }
 
 @implementation CDCFixedEntryHelper
