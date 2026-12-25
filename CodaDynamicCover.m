@@ -1886,6 +1886,32 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     return NO;
 }
 
+static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
+    static NSArray<NSString *> *titles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的"];
+    });
+    for (UIView *sub in view.subviews) {
+        NSString *text = nil;
+        if ([sub isKindOfClass:[UILabel class]]) {
+            text = ((UILabel *)sub).text;
+        } else if (sub.accessibilityLabel.length > 0) {
+            text = sub.accessibilityLabel;
+        }
+        if (text.length > 0 && [titles containsObject:text] && sub.window == window && !sub.hidden && sub.alpha > 0.05) {
+            CGRect frame = [sub convertRect:sub.bounds toView:window];
+            CGFloat topLimit = window.safeAreaInsets.top + 170.0;
+            if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.6 && frame.size.height > 24.0) {
+                return text;
+            }
+        }
+        NSString *found = CDCDetectPageTitle(sub, window);
+        if (found) return found;
+    }
+    return nil;
+}
+
 @implementation CDCFixedEntryHelper
 - (void)cdc_tapped {
     CDCShowEntryMenu();
@@ -1906,6 +1932,14 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
 
     BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
+    static BOOL lastOnRecommendPage = NO;
+    NSString *pageTitle = CDCDetectPageTitle(window, window);
+    if (pageTitle) {
+        lastOnRecommendPage = [pageTitle isEqualToString:@"推荐"];
+    } else if (onRecommendPage) {
+        lastOnRecommendPage = YES;
+    }
+    onRecommendPage = lastOnRecommendPage;
 
     if (!loggedOnce) {
         loggedOnce = YES;
@@ -1915,7 +1949,7 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
                  hasModal ? 1 : 0);
     }
 
-    if (hasModal) {
+    if (hasModal || !onRecommendPage) {
         self.button.hidden = YES;
         return;
     }
@@ -1923,11 +1957,18 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     if (!self.button) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
-        [btn setTitle:@"动态" forState:UIControlStateNormal];
-        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        UIImage *sparkle = [UIImage systemImageNamed:@"sparkles"
+                                   withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold]];
+        if (sparkle) {
+            [btn setImage:sparkle forState:UIControlStateNormal];
+            btn.tintColor = [UIColor labelColor];
+        } else {
+            [btn setTitle:@"动态" forState:UIControlStateNormal];
+            [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+            btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        }
         btn.backgroundColor = [UIColor clearColor];
-        btn.layer.cornerRadius = 22;
+        btn.layer.cornerRadius = 26;
         btn.clipsToBounds = YES;
         btn.layer.borderWidth = 0.5;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
@@ -1948,7 +1989,7 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
         glassView.contentView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.13 alpha:0.45];
         glassView.translatesAutoresizingMaskIntoConstraints = NO;
         glassView.userInteractionEnabled = NO;
-        glassView.layer.cornerRadius = 22;
+        glassView.layer.cornerRadius = 26;
         glassView.clipsToBounds = YES;
         [btn insertSubview:glassView atIndex:0];
         [NSLayoutConstraint activateConstraints:@[
@@ -1964,9 +2005,9 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
         [window addSubview:self.button];
     }
     self.button.translatesAutoresizingMaskIntoConstraints = YES;
-    self.button.frame = CGRectMake(window.bounds.size.width - 88.0,
-                                   window.safeAreaInsets.top + 6.0,
-                                   72.0, 44.0);
+    self.button.frame = CGRectMake(window.bounds.size.width - 68.0,
+                                   window.safeAreaInsets.top + 4.0,
+                                   52.0, 52.0);
     self.button.layer.zPosition = 9999.0;
     self.button.alpha = 1.0;
     self.button.hidden = NO;
