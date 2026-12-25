@@ -1932,6 +1932,48 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
     return best[@"title"];
 }
 
+static void CDCCollectSelectedAccessibility(id element, NSMutableArray *out, NSMutableSet *seen) {
+    if (!element || [seen containsObject:element]) return;
+    [seen addObject:element];
+    NSString *label = nil;
+    UIAccessibilityTraits traits = UIAccessibilityTraitNone;
+    @try {
+        if ([element respondsToSelector:@selector(accessibilityLabel)]) label = [element accessibilityLabel];
+        if ([element respondsToSelector:@selector(accessibilityTraits)]) traits = [element accessibilityTraits];
+    } @catch (__unused NSException *e) {}
+    if (label.length > 0 && (traits & UIAccessibilityTraitSelected)) {
+        [out addObject:label];
+    }
+    @try {
+        NSArray *elements = nil;
+        if ([element respondsToSelector:@selector(accessibilityElements)]) elements = [element accessibilityElements];
+        for (id child in elements) CDCCollectSelectedAccessibility(child, out, seen);
+    } @catch (__unused NSException *e) {}
+    if ([element isKindOfClass:[UIView class]]) {
+        for (UIView *sub in ((UIView *)element).subviews) {
+            CDCCollectSelectedAccessibility(sub, out, seen);
+        }
+    }
+}
+
+static NSString *CDCSelectedPageTitle(UIWindow *window) {
+    NSMutableArray *selected = [NSMutableArray array];
+    CDCCollectSelectedAccessibility(window, selected, [NSMutableSet set]);
+    static NSString *lastLogged = nil;
+    NSString *joined = [selected componentsJoinedByString:@","];
+    if (![joined isEqualToString:lastLogged]) {
+        lastLogged = [joined copy];
+        WriteLog(@"[入口诊断] selected accessibility: %@", joined.length ? joined : @"(none)");
+    }
+    NSArray *titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的"];
+    for (NSString *label in selected) {
+        for (NSString *t in titles) {
+            if ([label containsString:t]) return t;
+        }
+    }
+    return nil;
+}
+
 @implementation CDCFixedEntryHelper
 - (void)cdc_tapped {
     CDCShowEntryMenu();
@@ -1953,7 +1995,7 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
     BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
     static BOOL lastOnRecommendPage = YES;
-    NSString *pageTitle = CDCDetectPageTitle(window, window);
+    NSString *pageTitle = CDCSelectedPageTitle(window) ?: CDCDetectPageTitle(window, window);
     if (pageTitle) {
         lastOnRecommendPage = [pageTitle isEqualToString:@"探索"];
     } else if (onRecommendPage) {
