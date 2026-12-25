@@ -1537,6 +1537,45 @@ static void CodaDynamicCoverInit(void) {
     WriteLog(@"=== 插件初始化成功 (Apple Music 独立防跳转会话 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
     CleanupVideoCacheIfNeeded(YES);
 }
-static void CDC_HandleLongPressPlaceholder(void) {
-    // 占位：下一步再接真正的单指长按 3 秒回调
+@interface CDCGestureHelper : NSObject
+@property (nonatomic, copy) void (^onTriggered)(void);
+- (void)cdc_handleLongPress:(UILongPressGestureRecognizer *)gesture;
+@end
+
+@implementation CDCGestureHelper
+- (void)cdc_handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (gesture.numberOfTouches > 1) return;
+
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium];
+    [haptic impactOccurred];
+
+    if (self.onTriggered) {
+        self.onTriggered();
+    }
+}
+@end
+
+static CDCGestureHelper *CDCSharedGestureHelper(void) {
+    static CDCGestureHelper *helper = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        helper = [[CDCGestureHelper alloc] init];
+    });
+    return helper;
+}
+
+static void CDCAttachLongPressToView(UIView *targetView, void (^onTriggered)(void)) {
+    if (!targetView) return;
+    CDCGestureHelper *helper = CDCSharedGestureHelper();
+    helper.onTriggered = onTriggered;
+
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:helper action:@selector(cdc_handleLongPress:)];
+    lp.minimumPressDuration = 3.0;
+    lp.allowableMovement = 9.0;
+    lp.numberOfTouchesRequired = 1;
+    lp.cancelsTouchesInView = NO;
+    [targetView addGestureRecognizer:lp];
 }
