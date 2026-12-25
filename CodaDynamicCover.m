@@ -2058,3 +2058,5 @@ static void CDCSetupCustomEntry(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), attach);
     WriteLog(@"[入口] 自定义入口已就绪: 推荐页右上角液态玻璃按钮 + 长按 3 秒备用");
 }
+
+// rebuild trigger 2026-12-25
