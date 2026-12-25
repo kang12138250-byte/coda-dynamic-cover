@@ -65,18 +65,25 @@ static void WriteLog(NSString *format, ...) {
         @try {
             NSString *path = LogFilePath();
             NSFileManager *fm = [NSFileManager defaultManager];
+            NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+            if (!lineData) return;
+
             if (![fm fileExistsAtPath:path]) {
-                [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                NSMutableData *buf = [NSMutableData dataWithBytes:"\xEF\xBB\xBF" length:3];
+                [buf appendData:lineData];
+                [buf writeToFile:path atomically:YES];
             } else {
                 NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
                 unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
                 if (size > 512 * 1024) {
-                    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    NSMutableData *buf = [NSMutableData dataWithBytes:"\xEF\xBB\xBF" length:3];
+                    [buf appendData:lineData];
+                    [buf writeToFile:path atomically:YES];
                 } else {
                     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
                     if (fh) {
                         [fh seekToEndOfFile];
-                        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                        [fh writeData:lineData];
                         [fh closeFile];
                     }
                 }
@@ -683,7 +690,6 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
         }
     }
 
-    // 兜底：通过 m8tec 搜索接口直接查询（原歌手、合辑 Various Artists、单曲名）
     NSString *searchM3u8 = nil;
     if (cleanAlbum.length > 0) {
         if (mainArtist.length > 0) {
@@ -1565,6 +1571,7 @@ static void CodaDynamicCoverInit(void) {
     CleanupVideoCacheIfNeeded(YES);
     CDCSetupCustomEntry();
 }
+
 @interface CDCGestureHelper : NSObject
 @property (nonatomic, copy) void (^onTriggered)(void);
 - (void)cdc_handleLongPress:(UILongPressGestureRecognizer *)gesture;
@@ -1607,6 +1614,7 @@ static void CDCAttachLongPressToView(UIView *targetView, void (^onTriggered)(voi
     lp.cancelsTouchesInView = NO;
     [targetView addGestureRecognizer:lp];
 }
+
 static UIView *CDCKeyWindowRootView(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -1630,6 +1638,7 @@ static void CDCAttachLongPressToCurrentPage(void (^onTriggered)(void)) {
         CDCAttachLongPressToView(rootView, onTriggered);
     });
 }
+
 @interface CDCFloatingBadgeHelper : NSObject
 @property (nonatomic, strong) UIButton *button;
 @property (nonatomic, strong) NSTimer *hideTimer;
@@ -1713,7 +1722,6 @@ static void CDCShowAutoHideFloatingBadge(void (^onTap)(void)) {
         [badge cdc_showInView:rootView];
     });
 }
-
 
 #pragma mark - 自定义入口（长按 -> 徽章 -> 菜单）
 
@@ -1865,10 +1873,10 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     for (UIView *sub in view.subviews) {
         if ([sub isKindOfClass:[UILabel class]]) {
             UILabel *label = (UILabel *)sub;
-            if ([label.text isEqualToString:@"推荐"] && label.window == window && !label.hidden && label.alpha > 0.1) {
+            if ([label.text containsString:@"推荐"] && label.window == window && !label.hidden && label.alpha > 0.05) {
                 CGRect frame = [label convertRect:label.bounds toView:window];
-                CGFloat topLimit = window.safeAreaInsets.top + 90.0;
-                if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.6) {
+                CGFloat topLimit = window.safeAreaInsets.top + 160.0;
+                if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.75) {
                     return YES;
                 }
             }
@@ -1884,13 +1892,14 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
 }
 
 - (void)cdc_tick {
+    static BOOL loggedOnce = NO;
     UIWindow *window = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.isKeyWindow && w.rootViewController) {
-                window = w;
-                break;
+            if (!w.hidden && w.alpha > 0.01 && w.rootViewController) {
+                if (w.isKeyWindow) { window = w; break; }
+                if (!window) window = w;
             }
         }
         if (window) break;
@@ -1900,7 +1909,15 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
 
-    if (!onRecommendPage || hasModal) {
+    if (!loggedOnce) {
+        loggedOnce = YES;
+        WriteLog(@"[入口诊断] windows=%lu onRecommend=%d hasModal=%d",
+                 (unsigned long)[UIApplication sharedApplication].windows.count,
+                 onRecommendPage ? 1 : 0,
+                 hasModal ? 1 : 0);
+    }
+
+    if (hasModal) {
         self.button.hidden = YES;
         return;
     }
@@ -1953,6 +1970,7 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
             [self.button.heightAnchor constraintEqualToConstant:44]
         ]];
     }
+    self.button.alpha = 1.0;
     self.button.hidden = NO;
     [window bringSubviewToFront:self.button];
 }
@@ -1974,7 +1992,6 @@ static void CDCSetupCustomEntry(void) {
         }
         [fixedEntry cdc_tick];
     });
-    // 长按入口保留作备用
     void (^attach)(void) = ^{
         CDCAttachLongPressToCurrentPage(^{
             CDCShowAutoHideFloatingBadge(^{
