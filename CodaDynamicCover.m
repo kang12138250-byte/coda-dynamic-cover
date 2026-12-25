@@ -1963,7 +1963,7 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
                                    withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold]];
         if (sparkle) {
             [btn setImage:sparkle forState:UIControlStateNormal];
-            btn.tintColor = [UIColor labelColor];
+            btn.tintColor = [UIColor whiteColor];
         } else {
             [btn setTitle:@"动态" forState:UIControlStateNormal];
             [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
