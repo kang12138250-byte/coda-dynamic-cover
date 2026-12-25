@@ -2006,6 +2006,38 @@ static void CDCCollectAccessibilityTitles(id element, NSMutableArray *out, NSMut
     }
 }
 
+static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out, int depth) {
+    if (!view || depth > 25 || out.count > 120) return;
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    NSString *cls = NSStringFromClass([view class]);
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)view;
+        if (frame.size.width > window.bounds.size.width * 0.8 && frame.size.height > 200) {
+            [out addObject:[NSString stringWithFormat:@"SCROLL %@ frame=%@ offset=%@ content=%@",
+                cls, NSStringFromCGRect(frame),
+                NSStringFromCGPoint(sv.contentOffset), NSStringFromCGSize(sv.contentSize)]];
+        }
+    }
+    if (frame.origin.y < 260 && frame.origin.y > 0 && frame.size.height > 16 && frame.size.height < 90 &&
+        frame.origin.x > -20 && frame.origin.x < window.bounds.size.width) {
+        NSString *extra = @"";
+        if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length) {
+            extra = [NSString stringWithFormat:@" text=%@", ((UILabel *)view).text];
+        } else if ([view.layer isKindOfClass:[CATextLayer class]]) {
+            id str = ((CATextLayer *)view.layer).string;
+            if ([str isKindOfClass:[NSString class]] && [(NSString *)str length]) {
+                extra = [NSString stringWithFormat:@" layer=%@", str];
+            }
+        }
+        if (extra.length || [cls containsString:@"Text"] || [cls containsString:@"Label"] ||
+            [cls containsString:@"Hosting"] || [cls containsString:@"Navigation"]) {
+            [out addObject:[NSString stringWithFormat:@"%@ frame=%@ alpha=%.2f hidden=%d%@",
+                cls, NSStringFromCGRect(frame), view.alpha, view.hidden ? 1 : 0, extra]];
+        }
+    }
+    for (UIView *sub in view.subviews) CDCDumpViewTree(sub, window, out, depth + 1);
+}
+
 @implementation CDCFixedEntryHelper
 - (void)cdc_tapped {
     CDCShowEntryMenu();
@@ -2111,10 +2143,10 @@ static void CDCCollectAccessibilityTitles(id element, NSMutableArray *out, NSMut
     [window bringSubviewToFront:self.button];
     static NSInteger tickCount = 0;
     if ((tickCount++ % 10) == 0) {
-        NSMutableArray *axTitles = [NSMutableArray array];
-        CDCCollectAccessibilityTitles(window, axTitles, [NSMutableSet set], 0);
-        WriteLog(@"[入口诊断] page=%@ ax=%@", pageTitle ?: @"(nil)",
-                 axTitles.count ? [axTitles componentsJoinedByString:@"; "] : @"(none)");
+        NSMutableArray *dump = [NSMutableArray array];
+        CDCDumpViewTree(window, window, dump, 0);
+        WriteLog(@"[入口诊断] page=%@ tree=%@", pageTitle ?: @"(nil)",
+                 dump.count ? [dump componentsJoinedByString:@" | "] : @"(none)");
     }
 }
 @end
