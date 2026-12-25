@@ -2023,8 +2023,8 @@ static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out,
         NSString *extra = @"";
         if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length) {
             extra = [NSString stringWithFormat:@" text=%@", ((UILabel *)view).text];
-        } else if ([view.layer isKindOfClass:[CATextLayer class]]) {
-            id str = ((CATextLayer *)view.layer).string;
+        } else if ([NSStringFromClass([view.layer class]) isEqualToString:@"CATextLayer"]) {
+            id str = [view.layer valueForKey:@"string"];
             if ([str isKindOfClass:[NSString class]] && [(NSString *)str length]) {
                 extra = [NSString stringWithFormat:@" layer=%@", str];
             }
