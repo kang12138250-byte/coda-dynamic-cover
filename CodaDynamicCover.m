@@ -1579,3 +1579,25 @@ static void CDCAttachLongPressToView(UIView *targetView, void (^onTriggered)(voi
     lp.cancelsTouchesInView = NO;
     [targetView addGestureRecognizer:lp];
 }
+static UIView *CDCKeyWindowRootView(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        for (UIWindow *window in windowScene.windows) {
+            if (window.isKeyWindow && window.rootViewController.view) {
+                return window.rootViewController.view;
+            }
+        }
+    }
+    return nil;
+}
+
+static void CDCAttachLongPressToCurrentPage(void (^onTriggered)(void)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *rootView = CDCKeyWindowRootView();
+        if (!rootView) return;
+        if ([rootView viewWithTag:95271]) return;
+        rootView.tag = 95271;
+        CDCAttachLongPressToView(rootView, onTriggered);
+    });
+}
