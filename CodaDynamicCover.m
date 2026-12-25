@@ -1443,4 +1443,4 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
         if (hasFx) {
             UIImage *preview = Extract3x4PreviewImage(fxMp4Path);
-            id animated = BuildAnimatedArtworkWithFile(fx
+            id animated = BuildAnimatedArtworkWithFile(fxMp4Path, preview);
