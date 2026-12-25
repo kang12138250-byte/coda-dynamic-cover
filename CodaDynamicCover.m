@@ -1897,12 +1897,10 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (!w.hidden && w.alpha > 0.01 && w.rootViewController) {
-                if (w.isKeyWindow) { window = w; break; }
-                if (!window) window = w;
-            }
+            if (w.hidden || w.alpha <= 0.01 || !w.rootViewController) continue;
+            if (w.windowLevel != UIWindowLevelNormal) continue;
+            if (!window || w.isKeyWindow) window = w;
         }
-        if (window) break;
     }
     if (!window) return;
 
@@ -1917,7 +1915,7 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
                  hasModal ? 1 : 0);
     }
 
-    if (hasModal || !onRecommendPage) {
+    if (hasModal) {
         self.button.hidden = YES;
         return;
     }
@@ -1925,27 +1923,11 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     if (!self.button) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
-
-        UIImage *icon = nil;
-        if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
-            icon = [UIImage systemImageNamed:@"sparkles" withConfiguration:cfg];
-            if (!icon) {
-                icon = [UIImage systemImageNamed:@"music.note" withConfiguration:cfg];
-            }
-        }
-
-        if (icon) {
-            [btn setImage:icon forState:UIControlStateNormal];
-            btn.tintColor = [UIColor whiteColor];
-        } else {
-            [btn setTitle:@"✦" forState:UIControlStateNormal];
-            [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-            btn.titleLabel.font = [UIFont boldSystemFontOfSize:18];
-        }
-
+        [btn setTitle:@"动态" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
         btn.backgroundColor = [UIColor clearColor];
-        btn.layer.cornerRadius = 19;
+        btn.layer.cornerRadius = 22;
         btn.clipsToBounds = YES;
         btn.layer.borderWidth = 0.5;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
@@ -1963,9 +1945,10 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
             glassEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
         }
         UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glassEffect];
+        glassView.contentView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.13 alpha:0.45];
         glassView.translatesAutoresizingMaskIntoConstraints = NO;
         glassView.userInteractionEnabled = NO;
-        glassView.layer.cornerRadius = 19;
+        glassView.layer.cornerRadius = 22;
         glassView.clipsToBounds = YES;
         [btn insertSubview:glassView atIndex:0];
         [NSLayoutConstraint activateConstraints:@[
@@ -1979,16 +1962,26 @@ static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
     if (self.button.superview != window) {
         [self.button removeFromSuperview];
         [window addSubview:self.button];
-        [NSLayoutConstraint activateConstraints:@[
-            [self.button.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:9],
-            [self.button.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-16],
-            [self.button.widthAnchor constraintEqualToConstant:38],
-            [self.button.heightAnchor constraintEqualToConstant:38]
-        ]];
     }
+    self.button.translatesAutoresizingMaskIntoConstraints = YES;
+    self.button.frame = CGRectMake(window.bounds.size.width - 88.0,
+                                   window.safeAreaInsets.top + 6.0,
+                                   72.0, 44.0);
+    self.button.layer.zPosition = 9999.0;
     self.button.alpha = 1.0;
     self.button.hidden = NO;
+    if (self.button.titleLabel) {
+        [self.button bringSubviewToFront:self.button.titleLabel];
+    }
     [window bringSubviewToFront:self.button];
+    static NSInteger tickCount = 0;
+    if ((tickCount++ % 20) == 0) {
+        WriteLog(@"[入口诊断] tick window=%@ frame=%@ hidden=%d onRecommend=%d",
+                 NSStringFromClass([window class]),
+                 NSStringFromCGRect(self.button.frame),
+                 self.button.hidden ? 1 : 0,
+                 onRecommendPage ? 1 : 0);
+    }
 }
 @end
 
