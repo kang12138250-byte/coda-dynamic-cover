@@ -1537,3 +1537,6 @@ static void CodaDynamicCoverInit(void) {
     WriteLog(@"=== 插件初始化成功 (Apple Music 独立防跳转会话 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
     CleanupVideoCacheIfNeeded(YES);
 }
+static void CDC_HandleLongPressPlaceholder(void) {
+    // 占位：下一步再接真正的单指长按 3 秒回调
+}
