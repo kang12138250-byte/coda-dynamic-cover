@@ -1899,10 +1899,12 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
         } else if (sub.accessibilityLabel.length > 0) {
             text = sub.accessibilityLabel;
         }
-        if (text.length > 0 && [titles containsObject:text] && sub.window == window && !sub.hidden && sub.alpha > 0.05) {
+        if (text.length > 0 && [titles containsObject:text] && !sub.hidden && sub.alpha > 0.05) {
             CGRect frame = [sub convertRect:sub.bounds toView:window];
-            CGFloat topLimit = window.safeAreaInsets.top + 170.0;
-            if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.6 && frame.size.height > 24.0) {
+            if (frame.origin.y > window.safeAreaInsets.top - 10.0 &&
+                frame.origin.y < window.bounds.size.height * 0.45 &&
+                frame.origin.x < window.bounds.size.width * 0.65 &&
+                frame.size.height > 18.0) {
                 return text;
             }
         }
@@ -1932,7 +1934,7 @@ static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
 
     BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
-    static BOOL lastOnRecommendPage = NO;
+    static BOOL lastOnRecommendPage = YES;
     NSString *pageTitle = CDCDetectPageTitle(window, window);
     if (pageTitle) {
         lastOnRecommendPage = [pageTitle isEqualToString:@"推荐"];
