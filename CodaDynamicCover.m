@@ -1601,3 +1601,85 @@ static void CDCAttachLongPressToCurrentPage(void (^onTriggered)(void)) {
         CDCAttachLongPressToView(rootView, onTriggered);
     });
 }
+@interface CDCFloatingBadgeHelper : NSObject
+@property (nonatomic, strong) UIButton *button;
+@property (nonatomic, strong) NSTimer *hideTimer;
+@property (nonatomic, copy) void (^onTap)(void);
+- (void)cdc_showInView:(UIView *)parentView;
+- (void)cdc_scheduleAutoHide;
+- (void)cdc_buttonTapped;
+@end
+
+@implementation CDCFloatingBadgeHelper
+- (void)cdc_showInView:(UIView *)parentView {
+    if (!parentView) return;
+    if (!self.button) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        [btn setTitle:@"动态" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        btn.backgroundColor = [UIColor colorWithRed:0.88 green:0.18 blue:0.20 alpha:0.95];
+        btn.layer.cornerRadius = 14;
+        btn.alpha = 0.0;
+        [btn addTarget:self action:@selector(cdc_buttonTapped) forControlEvents:UIControlEventTouchUpInside];
+        self.button = btn;
+    }
+    if (self.button.superview != parentView) {
+        [self.button removeFromSuperview];
+        [parentView addSubview:self.button];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.button.topAnchor constraintEqualToAnchor:parentView.safeAreaLayoutGuide.topAnchor constant:12],
+            [self.button.trailingAnchor constraintEqualToAnchor:parentView.safeAreaLayoutGuide.trailingAnchor constant:-16],
+            [self.button.heightAnchor constraintEqualToConstant:28],
+            [self.button.widthAnchor constraintGreaterThanOrEqualToConstant:54]
+        ]];
+    }
+    [parentView bringSubviewToFront:self.button];
+    [UIView animateWithDuration:0.2 animations:^{
+        self.button.alpha = 1.0;
+    }];
+    [self cdc_scheduleAutoHide];
+}
+
+- (void)cdc_scheduleAutoHide {
+    [self.hideTimer invalidate];
+    self.hideTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                   target:self
+                                                 selector:@selector(cdc_hideAnimated)
+                                                 userInfo:nil
+                                                  repeats:NO];
+}
+
+- (void)cdc_hideAnimated {
+    [UIView animateWithDuration:0.25 animations:^{
+        self.button.alpha = 0.0;
+    }];
+}
+
+- (void)cdc_buttonTapped {
+    [self cdc_scheduleAutoHide];
+    if (self.onTap) {
+        self.onTap();
+    }
+}
+@end
+
+static CDCFloatingBadgeHelper *CDCSharedFloatingBadge(void) {
+    static CDCFloatingBadgeHelper *badge = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        badge = [[CDCFloatingBadgeHelper alloc] init];
+    });
+    return badge;
+}
+
+static void CDCShowAutoHideFloatingBadge(void (^onTap)(void)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *rootView = CDCKeyWindowRootView();
+        if (!rootView) return;
+        CDCFloatingBadgeHelper *badge = CDCSharedFloatingBadge();
+        badge.onTap = onTap;
+        [badge cdc_showInView:rootView];
+    });
+}
