@@ -27,6 +27,16 @@ static NSObject *gStateLock = nil;
 static NSTimeInterval gLastCacheCleanupTime = 0;
 static BOOL gCacheCleanupRunning = NO;
 
+static BOOL CDCIsEnabled(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:@"CDCEnabled"] == nil) return YES;
+    return [defaults boolForKey:@"CDCEnabled"];
+}
+
+static void CDCSetEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"CDCEnabled"];
+}
+
 #pragma mark - 日志与路径工具
 
 static NSString *LogFilePath(void) {
@@ -1340,6 +1350,9 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
     });
 }
 
+static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen);
+static void CDCSetupCustomEntry(void);
+
 #pragma mark - 主流程调度
 
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
@@ -1469,6 +1482,20 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
 
     NSString *songKey = [NSString stringWithFormat:@"%@|%@", songName ?: @"", artistName ?: @""];
     NSMutableDictionary *modifiedInfo = [info mutableCopy];
+    if (!CDCIsEnabled()) {
+        [modifiedInfo removeObjectForKey:@"MPNowPlayingInfoProperty3x4AnimatedArtwork"];
+        @synchronized(gStateLock) {
+            gLastNowPlayingInfo = [info copy];
+            if (![gLastObservedSongKey isEqualToString:songKey] && songName.length > 0) {
+                gLastObservedSongKey = [songKey copy];
+                gPlaybackGeneration++;
+            }
+        }
+        if (orig_setNowPlayingInfo) {
+            ((void (*)(id, SEL, NSDictionary *))orig_setNowPlayingInfo)(self, _cmd, modifiedInfo);
+        }
+        return;
+    }
     BOOL shouldTriggerAsync = NO;
     NSUInteger activeGen = 0;
 
@@ -1536,6 +1563,7 @@ static void CodaDynamicCoverInit(void) {
 
     WriteLog(@"=== 插件初始化成功 (Apple Music 独立防跳转会话 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
     CleanupVideoCacheIfNeeded(YES);
+    CDCSetupCustomEntry();
 }
 @interface CDCGestureHelper : NSObject
 @property (nonatomic, copy) void (^onTriggered)(void);
@@ -1596,8 +1624,9 @@ static void CDCAttachLongPressToCurrentPage(void (^onTriggered)(void)) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *rootView = CDCKeyWindowRootView();
         if (!rootView) return;
-        if ([rootView viewWithTag:95271]) return;
-        rootView.tag = 95271;
+        static const void *kCDCAttachedKey = &kCDCAttachedKey;
+        if (objc_getAssociatedObject(rootView, kCDCAttachedKey)) return;
+        objc_setAssociatedObject(rootView, kCDCAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CDCAttachLongPressToView(rootView, onTriggered);
     });
 }
@@ -1658,7 +1687,8 @@ static void CDCAttachLongPressToCurrentPage(void (^onTriggered)(void)) {
 }
 
 - (void)cdc_buttonTapped {
-    [self cdc_scheduleAutoHide];
+    [self.hideTimer invalidate];
+    [self cdc_hideAnimated];
     if (self.onTap) {
         self.onTap();
     }
@@ -1682,4 +1712,260 @@ static void CDCShowAutoHideFloatingBadge(void (^onTap)(void)) {
         badge.onTap = onTap;
         [badge cdc_showInView:rootView];
     });
+}
+
+
+#pragma mark - 自定义入口（长按 -> 徽章 -> 菜单）
+
+static UIViewController *CDCTopViewController(void) {
+    UIViewController *vc = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow && window.rootViewController) {
+                vc = window.rootViewController;
+                break;
+            }
+        }
+        if (vc) break;
+    }
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void CDCRegenerateCurrentCover(void) {
+    NSDictionary *info = nil;
+    @synchronized(gStateLock) {
+        info = [gLastNowPlayingInfo copy];
+    }
+    if (!info) {
+        WriteLog(@"[入口] 重新生成失败: 还没有播放信息");
+        return;
+    }
+    NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyTitle] : @"";
+    NSString *artist = [info[MPMediaItemPropertyArtist] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyArtist] : @"";
+    NSString *album = [info[MPMediaItemPropertyAlbumTitle] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyAlbumTitle] : @"";
+    NSString *songName = title;
+    NSString *artistName = artist;
+    NSRange dotRange = [artist rangeOfString:@" · "];
+    if (dotRange.location != NSNotFound) {
+        songName = [[artist substringToIndex:dotRange.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        artistName = [[artist substringFromIndex:dotRange.location + dotRange.length] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    if (songName.length == 0) {
+        WriteLog(@"[入口] 重新生成失败: 当前歌曲信息为空");
+        return;
+    }
+    NSString *songKey = [NSString stringWithFormat:@"%@|%@", songName, artistName ?: @""];
+    NSString *cacheKey = MD5Hex(songKey);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *suffix in @[@"_3x4.mp4", @"_v4_fx_3x4.mp4", @"_raw.mp4"]) {
+        NSString *path = [CacheDirectoryPath() stringByAppendingPathComponent:[cacheKey stringByAppendingString:suffix]];
+        [fm removeItemAtPath:path error:nil];
+    }
+    NSUInteger gen = 0;
+    @synchronized(gStateLock) {
+        [gAnimatedArtworkCache removeObjectForKey:songKey];
+        [gNoOfficialVideoSongs removeObject:songKey];
+        [gInFlightSongs addObject:songKey];
+        gPlaybackGeneration++;
+        gen = gPlaybackGeneration;
+    }
+    UIImage *staticCover = nil;
+    @try {
+        MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+        if ([artwork respondsToSelector:@selector(imageWithSize:)]) {
+            staticCover = [artwork imageWithSize:CGSizeMake(720, 720)];
+        }
+    } @catch (__unused NSException *e) {}
+    WriteLog(@"[入口] 重新生成当前封面: %@", songKey);
+    dispatch_async(gWorkQueue, ^{
+        ProcessCoverForSong(songName, artistName, album, songKey, staticCover, gen);
+    });
+}
+
+static void CDCClearVideoCache(void) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dir = CacheDirectoryPath();
+        NSUInteger removed = 0;
+        for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if ([name hasSuffix:@".mp4"] && [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil]) {
+                removed++;
+            }
+        }
+        @synchronized(gStateLock) {
+            [gAnimatedArtworkCache removeAllObjects];
+            [gNoOfficialVideoSongs removeAllObjects];
+        }
+        WriteLog(@"[入口] 已清理视频缓存: %lu 个文件", (unsigned long)removed);
+    });
+}
+
+static void CDCShowEntryMenu(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = CDCTopViewController();
+        if (!vc) return;
+        BOOL enabled = CDCIsEnabled();
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"动态封面"
+                                                                       message:enabled ? @"当前状态: 已开启" : @"当前状态: 已关闭"
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+        [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"关闭动态封面" : @"开启动态封面"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            CDCSetEnabled(!enabled);
+            WriteLog(@"[入口] 动态封面已%@", enabled ? @"关闭" : @"开启");
+            if (!enabled) {
+                CDCRegenerateCurrentCover();
+            }
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"重新生成当前歌曲封面"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            CDCRegenerateCurrentCover();
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"清理视频缓存"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(__unused UIAlertAction *action) {
+            CDCClearVideoCache();
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"查看日志"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            NSString *log = [NSString stringWithContentsOfFile:LogFilePath() encoding:NSUTF8StringEncoding error:nil] ?: @"暂无日志";
+            if (log.length > 2000) {
+                log = [log substringFromIndex:log.length - 2000];
+            }
+            UIAlertController *logAlert = [UIAlertController alertControllerWithTitle:@"CodaCoverLog"
+                                                                              message:log
+                                                                       preferredStyle:UIAlertControllerStyleAlert];
+            [logAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+            [CDCTopViewController() presentViewController:logAlert animated:YES completion:nil];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        if (alert.popoverPresentationController) {
+            alert.popoverPresentationController.sourceView = vc.view;
+            alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(vc.view.bounds), CGRectGetMidY(vc.view.bounds), 1, 1);
+            alert.popoverPresentationController.permittedArrowDirections = 0;
+        }
+        [vc presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+@interface CDCFixedEntryHelper : NSObject
+@property (nonatomic, strong) UIButton *button;
+@property (nonatomic, strong) NSTimer *timer;
+- (void)cdc_tick;
+- (void)cdc_tapped;
+@end
+
+static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UILabel class]]) {
+            UILabel *label = (UILabel *)sub;
+            if ([label.text isEqualToString:@"推荐"] && label.window == window && !label.hidden && label.alpha > 0.1) {
+                CGRect frame = [label convertRect:label.bounds toView:window];
+                CGFloat topLimit = window.safeAreaInsets.top + 90.0;
+                if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.6) {
+                    return YES;
+                }
+            }
+        }
+        if (CDCViewTreeHasRecommendTitle(sub, window)) return YES;
+    }
+    return NO;
+}
+
+@implementation CDCFixedEntryHelper
+- (void)cdc_tapped {
+    CDCShowEntryMenu();
+}
+
+- (void)cdc_tick {
+    UIWindow *window = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow && w.rootViewController) {
+                window = w;
+                break;
+            }
+        }
+        if (window) break;
+    }
+    if (!window) return;
+
+    BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
+    BOOL hasModal = window.rootViewController.presentedViewController != nil;
+
+    if (!onRecommendPage || hasModal) {
+        self.button.hidden = YES;
+        return;
+    }
+
+    if (!self.button) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        [btn setTitle:@"动" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        btn.backgroundColor = [UIColor colorWithRed:0.88 green:0.18 blue:0.20 alpha:0.92];
+        btn.layer.cornerRadius = 18;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.25;
+        btn.layer.shadowRadius = 6;
+        btn.layer.shadowOffset = CGSizeMake(0, 2);
+        btn.accessibilityLabel = @"动态封面入口";
+        [btn addTarget:self action:@selector(cdc_tapped) forControlEvents:UIControlEventTouchUpInside];
+        self.button = btn;
+    }
+    if (self.button.superview != window) {
+        [self.button removeFromSuperview];
+        [window addSubview:self.button];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.button.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:6],
+            [self.button.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-16],
+            [self.button.widthAnchor constraintEqualToConstant:36],
+            [self.button.heightAnchor constraintEqualToConstant:36]
+        ]];
+    }
+    self.button.hidden = NO;
+    [window bringSubviewToFront:self.button];
+}
+@end
+
+static void CDCSetupCustomEntry(void) {
+    static CDCFixedEntryHelper *fixedEntry = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fixedEntry = [[CDCFixedEntryHelper alloc] init];
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!fixedEntry.timer) {
+            fixedEntry.timer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                                  target:fixedEntry
+                                                                selector:@selector(cdc_tick)
+                                                                userInfo:nil
+                                                                 repeats:YES];
+        }
+        [fixedEntry cdc_tick];
+    });
+    // 长按入口保留作备用
+    void (^attach)(void) = ^{
+        CDCAttachLongPressToCurrentPage(^{
+            CDCShowAutoHideFloatingBadge(^{
+                CDCShowEntryMenu();
+            });
+        });
+    };
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        attach();
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), attach);
+    WriteLog(@"[入口] 自定义入口已就绪: 推荐页右上角固定按钮 + 长按 3 秒备用");
 }
