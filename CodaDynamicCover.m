@@ -1869,173 +1869,34 @@ static void CDCShowEntryMenu(void) {
 - (void)cdc_tapped;
 @end
 
-static BOOL CDCViewTreeHasRecommendTitle(UIView *view, UIWindow *window) {
-    for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:[UILabel class]]) {
-            UILabel *label = (UILabel *)sub;
-            if ([label.text containsString:@"推荐"] && label.window == window && !label.hidden && label.alpha > 0.05) {
-                CGRect frame = [label convertRect:label.bounds toView:window];
-                CGFloat topLimit = window.safeAreaInsets.top + 160.0;
-                if (frame.origin.y < topLimit && frame.origin.x < window.bounds.size.width * 0.75) {
-                    return YES;
-                }
-            }
-        }
-        if (CDCViewTreeHasRecommendTitle(sub, window)) return YES;
-    }
-    return NO;
-}
-
-static void CDCCollectPageTitles(UIView *view, UIWindow *window, NSMutableArray *out) {
-    static NSArray<NSString *> *titles = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的"];
-    });
-    for (UIView *sub in view.subviews) {
-        NSString *text = nil;
-        if ([sub isKindOfClass:[UILabel class]]) {
-            text = ((UILabel *)sub).text;
-        } else if (sub.accessibilityLabel.length > 0) {
-            text = sub.accessibilityLabel;
-        }
-        if (text.length > 0 && [titles containsObject:text] && !sub.hidden && sub.alpha > 0.05) {
-            CGRect frame = [sub convertRect:sub.bounds toView:window];
-            BOOL onScreen = CGRectIntersectsRect(frame, window.bounds) &&
-                            frame.origin.x > -10.0 &&
-                            frame.origin.x < window.bounds.size.width * 0.65 &&
-                            frame.origin.y > window.safeAreaInsets.top - 10.0 &&
-                            frame.origin.y < window.bounds.size.height * 0.45 &&
-                            frame.size.height > 18.0 &&
-                            frame.size.width > 20.0;
-            if (onScreen) {
-                [out addObject:@{@"title": text, @"frame": [NSValue valueWithCGRect:frame]}];
-            }
-        }
-        CDCCollectPageTitles(sub, window, out);
-    }
-}
-
-static NSString *CDCDetectPageTitle(UIView *view, UIWindow *window) {
-    NSMutableArray *candidates = [NSMutableArray array];
-    CDCCollectPageTitles(view, window, candidates);
-    if (candidates.count == 0) return nil;
-    // TabView keeps every page in the hierarchy; the visible page title is
-    // the largest one nearest the top-left on screen.
-    NSDictionary *best = nil;
-    CGFloat bestScore = -1;
-    for (NSDictionary *c in candidates) {
-        CGRect f = [c[@"frame"] CGRectValue];
-        CGFloat score = f.size.height * 1000.0 - f.origin.y - f.origin.x;
-        if (score > bestScore) { bestScore = score; best = c; }
-    }
-    return best[@"title"];
-}
-
-static void CDCCollectSelectedAccessibility(id element, NSMutableArray *out, NSMutableSet *seen) {
-    if (!element || [seen containsObject:element]) return;
-    [seen addObject:element];
-    NSString *label = nil;
-    UIAccessibilityTraits traits = UIAccessibilityTraitNone;
-    @try {
-        if ([element respondsToSelector:@selector(accessibilityLabel)]) label = [element accessibilityLabel];
-        if ([element respondsToSelector:@selector(accessibilityTraits)]) traits = [element accessibilityTraits];
-    } @catch (__unused NSException *e) {}
-    if (label.length > 0 && (traits & UIAccessibilityTraitSelected)) {
-        [out addObject:label];
-    }
-    @try {
-        NSArray *elements = nil;
-        if ([element respondsToSelector:@selector(accessibilityElements)]) elements = [element accessibilityElements];
-        for (id child in elements) CDCCollectSelectedAccessibility(child, out, seen);
-    } @catch (__unused NSException *e) {}
-    if ([element isKindOfClass:[UIView class]]) {
-        for (UIView *sub in ((UIView *)element).subviews) {
-            CDCCollectSelectedAccessibility(sub, out, seen);
-        }
-    }
-}
-
-static NSString *CDCSelectedPageTitle(UIWindow *window) {
-    NSMutableArray *selected = [NSMutableArray array];
-    CDCCollectSelectedAccessibility(window, selected, [NSMutableSet set]);
-    static NSString *lastLogged = nil;
-    NSString *joined = [selected componentsJoinedByString:@","];
-    if (![joined isEqualToString:lastLogged]) {
-        lastLogged = [joined copy];
-        WriteLog(@"[入口诊断] selected accessibility: %@", joined.length ? joined : @"(none)");
-    }
-    NSArray *titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的"];
-    for (NSString *label in selected) {
-        for (NSString *t in titles) {
-            if ([label containsString:t]) return t;
-        }
-    }
-    return nil;
-}
-
-static void CDCCollectAccessibilityTitles(id element, NSMutableArray *out, NSMutableSet *seen, int depth) {
-    if (!element || depth > 30 || [seen containsObject:element]) return;
-    [seen addObject:element];
-    NSArray *titles = @[@"推荐", @"音乐库", @"探索", @"搜索", @"设置", @"我的", @"排行榜"];
-    NSString *label = nil;
-    CGRect frame = CGRectZero;
-    UIAccessibilityTraits traits = UIAccessibilityTraitNone;
-    @try {
-        if ([element respondsToSelector:@selector(accessibilityLabel)]) label = [element accessibilityLabel];
-        if ([element respondsToSelector:@selector(accessibilityFrame)]) frame = [element accessibilityFrame];
-        if ([element respondsToSelector:@selector(accessibilityTraits)]) traits = [element accessibilityTraits];
-    } @catch (__unused NSException *e) {}
-    if (label.length > 0) {
-        for (NSString *t in titles) {
-            if ([label containsString:t]) {
-                [out addObject:[NSString stringWithFormat:@"%@|%@|%llu", label, NSStringFromCGRect(frame), (unsigned long long)traits]];
-                break;
-            }
-        }
-    }
-    @try {
-        NSArray *elements = nil;
-        if ([element respondsToSelector:@selector(accessibilityElements)]) elements = [element accessibilityElements];
-        for (id child in elements) CDCCollectAccessibilityTitles(child, out, seen, depth + 1);
-    } @catch (__unused NSException *e) {}
-    if ([element isKindOfClass:[UIView class]]) {
-        for (UIView *sub in ((UIView *)element).subviews) {
-            CDCCollectAccessibilityTitles(sub, out, seen, depth + 1);
-        }
-    }
-}
-
-static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out, int depth) {
-    if (!view || depth > 25 || out.count > 120) return;
-    CGRect frame = [view convertRect:view.bounds toView:window];
+// 探索页判定（2026-12-27 诊断日志实证）：
+// 探索页独有搜索框占位文本「搜索歌曲、歌手、专辑、歌单」(UITextFieldLabel, y≈146)；
+// 推荐/音乐库均无。SwiftUI 标题与无障碍树无信号（page=(nil) ax=(none)），不再使用。
+// 标题控件宽度仅作辅助日志：探索/推荐=34(2字)，音乐库=50.66(3字)。
+static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *titleWidth, int depth) {
+    if (!view || depth > 30) return NO;
+    BOOL found = NO;
     NSString *cls = NSStringFromClass([view class]);
-    if ([view isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)view;
-        if (frame.size.width > window.bounds.size.width * 0.8 && frame.size.height > 200) {
-            [out addObject:[NSString stringWithFormat:@"SCROLL %@ frame=%@ offset=%@ content=%@",
-                cls, NSStringFromCGRect(frame),
-                NSStringFromCGPoint(sv.contentOffset), NSStringFromCGSize(sv.contentSize)]];
-        }
+    if ([cls isEqualToString:@"_UINavigationBarTitleControl"] && titleWidth) {
+        CGRect f = [view convertRect:view.bounds toView:window];
+        if (f.origin.y < 140) *titleWidth = f.size.width;
     }
-    if (frame.origin.y < 260 && frame.origin.y > 0 && frame.size.height > 16 && frame.size.height < 90 &&
-        frame.origin.x > -20 && frame.origin.x < window.bounds.size.width) {
-        NSString *extra = @"";
-        if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length) {
-            extra = [NSString stringWithFormat:@" text=%@", ((UILabel *)view).text];
-        } else if ([NSStringFromClass([view.layer class]) isEqualToString:@"CATextLayer"]) {
-            id str = [view.layer valueForKey:@"string"];
-            if ([str isKindOfClass:[NSString class]] && [(NSString *)str length]) {
-                extra = [NSString stringWithFormat:@" layer=%@", str];
+    if ([view isKindOfClass:[UILabel class]] && !view.hidden && view.alpha > 0.05) {
+        NSString *text = ((UILabel *)view).text;
+        if ([text containsString:@"搜索歌曲"] && [text containsString:@"歌手"]) {
+            CGRect f = [view convertRect:view.bounds toView:window];
+            // 必须在屏内顶部区域，排除 TabView 缓存的离屏页
+            if (CGRectIntersectsRect(f, window.bounds) &&
+                f.origin.y > 80 && f.origin.y < 320 &&
+                f.origin.x > -20 && f.origin.x < window.bounds.size.width) {
+                found = YES;
             }
         }
-        if (extra.length || [cls containsString:@"Text"] || [cls containsString:@"Label"] ||
-            [cls containsString:@"Hosting"] || [cls containsString:@"Navigation"]) {
-            [out addObject:[NSString stringWithFormat:@"%@ frame=%@ alpha=%.2f hidden=%d%@",
-                cls, NSStringFromCGRect(frame), view.alpha, view.hidden ? 1 : 0, extra]];
-        }
     }
-    for (UIView *sub in view.subviews) CDCDumpViewTree(sub, window, out, depth + 1);
+    for (UIView *sub in view.subviews) {
+        if (CDCScanExploreSignals(sub, window, titleWidth, depth + 1)) found = YES;
+    }
+    return found;
 }
 
 @implementation CDCFixedEntryHelper
@@ -2044,7 +1905,6 @@ static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out,
 }
 
 - (void)cdc_tick {
-    static BOOL loggedOnce = NO;
     UIWindow *window = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -2056,26 +1916,20 @@ static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out,
     }
     if (!window) return;
 
-    BOOL onRecommendPage = CDCViewTreeHasRecommendTitle(window, window);
+    CGFloat titleWidth = 0;
+    BOOL onExplorePage = CDCScanExploreSignals(window, window, &titleWidth, 0);
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
-    static BOOL lastOnRecommendPage = YES;
-    NSString *pageTitle = CDCSelectedPageTitle(window) ?: CDCDetectPageTitle(window, window);
-    if (pageTitle) {
-        lastOnRecommendPage = [pageTitle isEqualToString:@"探索"];
-    } else if (onRecommendPage) {
-        lastOnRecommendPage = YES;
+    static BOOL lastOnExplorePage = NO;
+    static BOOL firstTick = YES;
+    if (firstTick || onExplorePage != lastOnExplorePage) {
+        firstTick = NO;
+        WriteLog(@"[入口] page=%@ searchField=%d titleWidth=%.1f hasModal=%d",
+                 onExplorePage ? @"explore" : @"other",
+                 onExplorePage ? 1 : 0, titleWidth, hasModal ? 1 : 0);
     }
-    onRecommendPage = lastOnRecommendPage;
+    lastOnExplorePage = onExplorePage;
 
-    if (!loggedOnce) {
-        loggedOnce = YES;
-        WriteLog(@"[入口诊断] windows=%lu onRecommend=%d hasModal=%d",
-                 (unsigned long)[UIApplication sharedApplication].windows.count,
-                 onRecommendPage ? 1 : 0,
-                 hasModal ? 1 : 0);
-    }
-
-    if (hasModal || !onRecommendPage) {
+    if (hasModal || !onExplorePage) {
         self.button.hidden = YES;
         return;
     }
@@ -2141,13 +1995,6 @@ static void CDCDumpViewTree(UIView *view, UIWindow *window, NSMutableArray *out,
         [self.button bringSubviewToFront:self.button.titleLabel];
     }
     [window bringSubviewToFront:self.button];
-    static NSInteger tickCount = 0;
-    if ((tickCount++ % 10) == 0) {
-        NSMutableArray *dump = [NSMutableArray array];
-        CDCDumpViewTree(window, window, dump, 0);
-        WriteLog(@"[入口诊断] page=%@ tree=%@", pageTitle ?: @"(nil)",
-                 dump.count ? [dump componentsJoinedByString:@" | "] : @"(none)");
-    }
 }
 @end
 
@@ -2187,3 +2034,5 @@ static void CDCSetupCustomEntry(void) {
 // rebuild trigger 2026-12-25
 
 // rebuild trigger 2026-12-25 #52 runner failure
+
+// rebuild trigger 2026-12-25 #55 runner failure
