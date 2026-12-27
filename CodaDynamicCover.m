@@ -1072,6 +1072,125 @@ static UIImage *MakeFeatheredForegroundImage(UIImage *src, CGSize targetSize) {
     return out;
 }
 
+
+// 3D 主体分割：Vision 前景实例蒙版（动态加载，不链接 Vision 框架）
+// 成功返回主体抠图前景层（透明底）；失败/无主体返回 nil，调用方回退中心景深
+static UIImage *MakeSubjectForegroundImage(UIImage *src, CGSize targetSize) {
+    UIImage *full = MakeAspectFillImage(src, targetSize);
+    if (!full || !full.CGImage) return nil;
+    @try {
+        dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY);
+        dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
+        dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+        Class reqCls = NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest");
+        Class handlerCls = NSClassFromString(@"VNImageRequestHandler");
+        Class ciImageCls = NSClassFromString(@"CIImage");
+        Class ciFilterCls = NSClassFromString(@"CIFilter");
+        Class ciContextCls = NSClassFromString(@"CIContext");
+        if (!reqCls || !handlerCls || !ciImageCls || !ciContextCls) {
+            WriteLog(@"[3D] 回退中心景深: Vision 类不可用");
+            return nil;
+        }
+        id request = [[reqCls alloc] init];
+        id handler = ((id (*)(id, SEL, CGImageRef, NSDictionary *))objc_msgSend)(
+            [handlerCls alloc], NSSelectorFromString(@"initWithCGImage:options:"), full.CGImage, @{});
+        if (!request || !handler) {
+            WriteLog(@"[3D] 回退中心景深: Vision 请求创建失败");
+            return nil;
+        }
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSArray *, NSError **))objc_msgSend)(
+            handler, NSSelectorFromString(@"performRequests:error:"), @[request], &err);
+        NSArray *results = ok ? [request valueForKey:@"results"] : nil;
+        id obs = results.firstObject;
+        if (!ok || !obs) {
+            WriteLog(@"[3D] 回退中心景深: Vision 分割无结果 err=%@", err.localizedDescription ?: @"none");
+            return nil;
+        }
+        id instances = [obs valueForKey:@"allInstances"];
+        if (!instances || [instances count] == 0) {
+            WriteLog(@"[3D] 回退中心景深: 未检测到主体");
+            return nil;
+        }
+        CVPixelBufferRef maskBuf = ((CVPixelBufferRef (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+            obs, NSSelectorFromString(@"generateScaledMaskForImageForInstances:fromRequestHandler:error:"),
+            instances, handler, &err);
+        if (!maskBuf) {
+            WriteLog(@"[3D] 回退中心景深: 蒙版生成失败 err=%@", err.localizedDescription ?: @"none");
+            return nil;
+        }
+        size_t (*pW)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
+        size_t (*pH)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+        void (*pRel)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
+        size_t mw = pW ? pW(maskBuf) : 0;
+        size_t mh = pH ? pH(maskBuf) : 0;
+        id ciMask = ((id (*)(id, SEL, CVPixelBufferRef))objc_msgSend)(
+            (id)ciImageCls, NSSelectorFromString(@"imageWithCVPixelBuffer:"), maskBuf);
+        if (pRel) pRel(maskBuf);
+        if (!ciMask || mw == 0 || mh == 0) {
+            WriteLog(@"[3D] 回退中心景深: 蒙版转图失败");
+            return nil;
+        }
+        // 蒙版轻微模糊羽化边缘，防抠图锯齿
+        id ciOut = ciMask;
+        if (ciFilterCls) {
+            id blur = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+                (id)ciFilterCls, NSSelectorFromString(@"filterWithName:"), @"CIGaussianBlur");
+            if (blur) {
+                [blur setValue:ciMask forKey:@"inputImage"];
+                [blur setValue:@(2.5) forKey:@"inputRadius"];
+                id blurred = [blur valueForKey:@"outputImage"];
+                if (blurred) ciOut = blurred;
+            }
+        }
+        id ciCtx = ((id (*)(id, SEL, id))objc_msgSend)(
+            (id)ciContextCls, NSSelectorFromString(@"contextWithOptions:"), nil);
+        CGImageRef maskCG = ciCtx ? ((CGImageRef (*)(id, SEL, id, CGRect))objc_msgSend)(
+            ciCtx, NSSelectorFromString(@"createCGImage:fromRect:"), ciOut,
+            CGRectMake(0, 0, (CGFloat)mw, (CGFloat)mh)) : NULL;
+        if (!maskCG) {
+            WriteLog(@"[3D] 回退中心景深: 蒙版渲染失败");
+            return nil;
+        }
+        UIImage *maskImg = [UIImage imageWithCGImage:maskCG];
+        CGImageRelease(maskCG);
+        // 主体覆盖率检查：太小/几乎全屏都不可信，回退
+        CGFloat coverage = 0;
+        {
+            NSInteger sw = 54, sh = 72;
+            CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+            uint8_t *buf = calloc((size_t)(sw * sh), 1);
+            CGContextRef sctx = CGBitmapContextCreate(buf, sw, sh, 8, sw, gray, kCGImageAlphaNone);
+            if (sctx) {
+                CGContextDrawImage(sctx, CGRectMake(0, 0, sw, sh), maskImg.CGImage);
+                NSInteger hit = 0;
+                for (NSInteger i = 0; i < sw * sh; i++) if (buf[i] > 128) hit++;
+                coverage = (CGFloat)hit / (CGFloat)(sw * sh);
+                CGContextRelease(sctx);
+            }
+            free(buf);
+            CGColorSpaceRelease(gray);
+        }
+        if (coverage < 0.03 || coverage > 0.85) {
+            WriteLog(@"[3D] 回退中心景深: 主体覆盖率异常 %.2f", coverage);
+            return nil;
+        }
+        // 前景 = 全幅封面 × 蒙版（destinationIn）
+        UIGraphicsBeginImageContextWithOptions(targetSize, NO, 1.0);
+        [full drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        CGContextSetBlendMode(ctx, kCGBlendModeDestinationIn);
+        [maskImg drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+        UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        WriteLog(@"[3D] 主体分割成功 coverage=%.2f", coverage);
+        return out;
+    } @catch (NSException *e) {
+        WriteLog(@"[3D] 回退中心景深: 异常 %@", e.reason ?: e.name);
+        return nil;
+    }
+}
+
 typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
     CodaDynamicStyleBreathing = 0,
     CodaDynamicStylePendulumCard = 1,
@@ -1173,7 +1292,8 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         fullCoverImg = MakeAspectFillImage(coverImage, CGSizeMake(width, height));
     } else if (style == CodaDynamicStyleDepth3D) {
         backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
-        foregroundImg = MakeFeatheredForegroundImage(coverImage, CGSizeMake(width, height));
+        foregroundImg = MakeSubjectForegroundImage(coverImage, CGSizeMake(width, height));
+        if (!foregroundImg) foregroundImg = MakeFeatheredForegroundImage(coverImage, CGSizeMake(width, height));
     } else {
         backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
         cardImg = MakeFloatingCardImage(coverImage, 400.0, 480.0);
@@ -1332,23 +1452,27 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                     }
                 } else if (style == CodaDynamicStyleDepth3D && backdropImg.CGImage && foregroundImg.CGImage) {
                     // 背景层：放大+模糊，缓慢反向平移
-                    CGFloat bgScale = 1.16;
+                    CGFloat bgScale = 1.24;
                     CGFloat bgW = (CGFloat)width * bgScale;
                     CGFloat bgH = (CGFloat)height * bgScale;
-                    CGFloat bgDx = (CGFloat)(-14.0 * sin(2.0 * M_PI * t));
-                    CGFloat bgDy = (CGFloat)(-10.0 * cos(2.0 * M_PI * t));
+                    CGFloat bgDx = (CGFloat)(-15.0 * sin(2.0 * M_PI * t));
+                    CGFloat bgDy = (CGFloat)(-11.0 * cos(2.0 * M_PI * t));
                     CGContextDrawImage(ctx, CGRectMake(((CGFloat)width - bgW) * 0.5 + bgDx,
                                                        ((CGFloat)height - bgH) * 0.5 + bgDy,
                                                        bgW, bgH), backdropImg.CGImage);
                     // 前景层：羽化清晰区，正向平移+轻微缩放，与背景形成视差（往返运动无缝循环）
-                    CGFloat fgScale = 1.03 + 0.035 * (CGFloat)wave;
+                    CGFloat fgScale = 1.07 + 0.045 * (CGFloat)wave;
                     CGFloat fgW = (CGFloat)width * fgScale;
                     CGFloat fgH = (CGFloat)height * fgScale;
-                    CGFloat fgDx = (CGFloat)(16.0 * sin(2.0 * M_PI * t));
-                    CGFloat fgDy = (CGFloat)(11.0 * cos(2.0 * M_PI * t));
+                    CGFloat fgDx = (CGFloat)(26.0 * sin(2.0 * M_PI * t));
+                    CGFloat fgDy = (CGFloat)(17.0 * cos(2.0 * M_PI * t));
+                    CGContextSaveGState(ctx);
+                    CGContextSetShadowWithColor(ctx, CGSizeMake(0, -10), 22.0,
+                                                [UIColor colorWithWhite:0.0 alpha:0.5].CGColor);
                     CGContextDrawImage(ctx, CGRectMake(((CGFloat)width - fgW) * 0.5 + fgDx,
                                                        ((CGFloat)height - fgH) * 0.5 + fgDy,
                                                        fgW, fgH), foregroundImg.CGImage);
+                    CGContextRestoreGState(ctx);
                     // 光泽扫过 + 暗角，增强立体感
                     if (shimmerGradient && t < 0.75) {
                         double p = t / 0.75;
@@ -1463,7 +1587,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
     // 3D 缓存与视频模式分开命名，避免串缓存
     NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:
-        [NSString stringWithFormat:is3D ? @"%@_v1_3d_fx_3x4.mp4" : @"%@_v4_fx_3x4.mp4", cacheKey]];
+        [NSString stringWithFormat:is3D ? @"%@_v2_3d_fx_3x4.mp4" : @"%@_v4_fx_3x4.mp4", cacheKey]];
 
     if (is3D) {
         // 3D 模式：不用视频，跳过官方视频查询/下载，静态封面直接生成景深动效
@@ -1979,7 +2103,7 @@ static void CDCRegenerateCurrentCoverToast(BOOL showToast, NSString *initialToas
     NSString *cacheKey = MD5Hex(songKey);
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *suffixes = CDCIs3DMode()
-        ? @[@"_v1_3d_fx_3x4.mp4"]
+        ? @[@"_v2_3d_fx_3x4.mp4", @"_v1_3d_fx_3x4.mp4"]
         : @[@"_3x4.mp4", @"_v4_fx_3x4.mp4", @"_raw.mp4"];
     for (NSString *suffix in suffixes) {
         NSString *path = [CacheDirectoryPath() stringByAppendingPathComponent:[cacheKey stringByAppendingString:suffix]];
