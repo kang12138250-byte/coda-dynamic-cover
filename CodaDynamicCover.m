@@ -1725,24 +1725,6 @@ static void CDCShowAutoHideFloatingBadge(void (^onTap)(void)) {
 
 #pragma mark - 自定义入口（长按 -> 徽章 -> 菜单）
 
-static UIViewController *CDCTopViewController(void) {
-    UIViewController *vc = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (window.isKeyWindow && window.rootViewController) {
-                vc = window.rootViewController;
-                break;
-            }
-        }
-        if (vc) break;
-    }
-    while (vc.presentedViewController) {
-        vc = vc.presentedViewController;
-    }
-    return vc;
-}
-
 static void CDCRegenerateCurrentCover(void) {
     NSDictionary *info = nil;
     @synchronized(gStateLock) {
@@ -1848,6 +1830,162 @@ static void CDCCloseEntryMenu(BOOL animated) {
 }
 @end
 
+
+#pragma mark - 日志查看器（自绘卡片 + UITextView，替代 UIAlertController 长文本）
+// 旧版把 6000 字塞进 UIAlertController message，iOS 26 玻璃渲染下滚动重排卡顿/重影；
+// 且每次全文件读入（日志上限 512KB）再截尾。新版只读文件尾部 32KB、最近 300 行，
+// UITextView 原生滚动 + 非连续布局，打开自动滚到底。
+static UIView *gLogOverlay = nil;
+static BOOL gLogOverlayOpen = NO;  // tick 据此暂停扫描并隐藏星芒，关闭后恢复
+
+static NSString *CDCReadLogTail(void) {
+    NSString *path = LogFilePath();
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return @"暂无日志";
+    unsigned long long size = [fh seekToEndOfFile];
+    const unsigned long long kTailBytes = 32 * 1024;
+    unsigned long long start = size > kTailBytes ? size - kTailBytes : 0;
+    [fh seekToFileOffset:start];
+    NSData *data = [fh readDataToEndOfFile];
+    [fh closeFile];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) {  // 尾部截断可能切坏多字节字符，丢首行重试
+        NSUInteger nl = [data rangeOfData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]
+                                  options:0 range:NSMakeRange(0, data.length)].location;
+        if (nl != NSNotFound && nl + 1 < data.length) {
+            text = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(nl + 1, data.length - nl - 1)]
+                                         encoding:NSUTF8StringEncoding];
+        }
+    }
+    if (text.length == 0) return @"暂无日志";
+    if (start > 0) {  // 丢弃可能被截断的首行
+        NSRange nl = [text rangeOfString:@"\n"];
+        if (nl.location != NSNotFound) text = [text substringFromIndex:nl.location + 1];
+    }
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    if (lines.count > 300) {
+        lines = [lines subarrayWithRange:NSMakeRange(lines.count - 300, 300)];
+        text = [lines componentsJoinedByString:@"\n"];
+    }
+    return text;
+}
+
+static void CDCCloseLogOverlay(void) {
+    UIView *overlay = gLogOverlay;
+    gLogOverlay = nil;
+    gLogOverlayOpen = NO;  // 先清标志，tick 下一帧恢复星芒显隐
+    if (!overlay) return;
+    [UIView animateWithDuration:0.18 animations:^{
+        overlay.alpha = 0.0;
+    } completion:^(__unused BOOL finished) {
+        [overlay removeFromSuperview];
+    }];
+}
+
+@interface CDCLogOverlayTarget : NSObject
+@property (nonatomic, strong) UIView *card;
+@end
+@implementation CDCLogOverlayTarget
+- (void)cdc_closeLog { CDCCloseLogOverlay(); }
+- (void)cdc_logOverlayTapped:(UITapGestureRecognizer *)gr {
+    CGPoint pt = [gr locationInView:gr.view];
+    if (!CGRectContainsPoint(self.card.frame, pt)) CDCCloseLogOverlay();
+}
+@end
+
+static void CDCShowLogOverlay(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gLogOverlay) return;
+        UIWindow *window = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden || w.alpha <= 0.01 || !w.rootViewController) continue;
+                if (w.windowLevel != UIWindowLevelNormal) continue;
+                if (!window || w.isKeyWindow) window = w;
+            }
+        }
+        if (!window) return;
+        NSString *logText = CDCReadLogTail();
+
+        UIView *overlay = [[UIView alloc] initWithFrame:window.bounds];
+        overlay.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
+        overlay.layer.zPosition = 9997.0;  // 星芒 9999 / 菜单 9998 之下，打开期间星芒由 tick 隐藏
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        CGFloat W = window.bounds.size.width, H = window.bounds.size.height;
+        CGFloat cardX = 16.0, cardW = W - 32.0;
+        CGFloat cardY = window.safeAreaInsets.top + 24.0;
+        CGFloat cardH = H - cardY - window.safeAreaInsets.bottom - 32.0;
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(cardX, cardY, cardW, cardH)];
+        card.backgroundColor = [UIColor systemBackgroundColor];
+        card.layer.cornerRadius = 20.0;
+        card.layer.shadowColor = [UIColor blackColor].CGColor;
+        card.layer.shadowOpacity = 0.2;
+        card.layer.shadowRadius = 18.0;
+        card.layer.shadowOffset = CGSizeMake(0, 6);
+        [overlay addSubview:card];
+
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, cardW - 100, 24)];
+        title.text = @"日志（最近 300 行）";
+        title.font = [UIFont boldSystemFontOfSize:16];
+        title.textColor = [UIColor labelColor];
+        [card addSubview:title];
+
+        static CDCLogOverlayTarget *target = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{ target = [[CDCLogOverlayTarget alloc] init]; });
+        target.card = card;
+
+        UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        closeBtn.frame = CGRectMake(cardW - 76, 8, 64, 32);
+        closeBtn.backgroundColor = [UIColor secondarySystemFillColor];
+        closeBtn.layer.cornerRadius = 16.0;
+        [closeBtn setTitle:@"关闭" forState:UIControlStateNormal];
+        [closeBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        closeBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        [closeBtn addTarget:target action:@selector(cdc_closeLog)
+           forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:closeBtn];
+
+        UITextView *textView = [[UITextView alloc] initWithFrame:
+            CGRectMake(12, 48, cardW - 24, cardH - 60)];
+        textView.editable = NO;
+        textView.selectable = YES;
+        textView.dataDetectorTypes = UIDataDetectorTypeNone;
+        textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+        textView.textColor = [UIColor labelColor];
+        textView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        textView.layer.cornerRadius = 12.0;
+        textView.textContainerInset = UIEdgeInsetsMake(8, 8, 8, 8);
+        textView.layoutManager.allowsNonContiguousLayout = YES;  // 长文本滚动不全量排版
+        textView.alwaysBounceVertical = YES;
+        textView.text = logText;
+        [card addSubview:textView];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:target action:@selector(cdc_logOverlayTapped:)];
+        tap.cancelsTouchesInView = NO;
+        [overlay addGestureRecognizer:tap];
+
+        gLogOverlay = overlay;
+        gLogOverlayOpen = YES;
+        [window addSubview:overlay];
+        overlay.alpha = 0.0;
+        [UIView animateWithDuration:0.2 animations:^{ overlay.alpha = 1.0; }];
+        // 布局完成后滚到底（最新日志在底部）
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [textView layoutIfNeeded];
+            CGFloat maxOffset = textView.contentSize.height - textView.bounds.size.height
+                                + textView.contentInset.bottom;
+            if (maxOffset > 0) {
+                [textView setContentOffset:CGPointMake(0, maxOffset) animated:NO];
+            }
+        });
+        WriteLog(@"[入口] 日志已打开（UITextView，最近300行）");
+    });
+}
+
 @interface CDCEntryMenuTarget : NSObject
 @end
 @implementation CDCEntryMenuTarget
@@ -1866,16 +2004,9 @@ static void CDCCloseEntryMenu(BOOL animated) {
         case 3:
             CDCClearVideoCache();
             break;
-        case 4: {
-            NSString *log = [NSString stringWithContentsOfFile:LogFilePath() encoding:NSUTF8StringEncoding error:nil] ?: @"暂无日志";
-            if (log.length > 6000) log = [log substringFromIndex:log.length - 6000];
-            UIAlertController *logAlert = [UIAlertController alertControllerWithTitle:@"CodaCoverLog"
-                                                                              message:log
-                                                                       preferredStyle:UIAlertControllerStyleAlert];
-            [logAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-            [CDCTopViewController() presentViewController:logAlert animated:YES completion:nil];
+        case 4:
+            CDCShowLogOverlay();
             break;
-        }
     }
 }
 - (void)cdc_overlayTapped:(UITapGestureRecognizer *)gr {
@@ -2068,6 +2199,10 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
 }
 
 - (void)cdc_tick {
+    if (gLogOverlayOpen) {  // 日志打开：暂停扫描防滚动卡顿，星芒隐藏，关后下一帧恢复
+        self.button.hidden = YES;
+        return;
+    }
     UIWindow *window = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -2078,6 +2213,13 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
         }
     }
     if (!window) return;
+    if (window.rootViewController.presentedViewController) {
+        // 真 modal 打开：暂停页面扫描（原版仍每帧快查/0.1s 全树扫，加重 modal 滚动负担），
+        // 星芒隐藏、菜单关闭；modal 关闭后下一帧自动恢复判定与显隐
+        if (gEntryMenuOverlay) CDCCloseEntryMenu(NO);
+        self.button.hidden = YES;
+        return;
+    }
 
     self.frameCount++;
     CGFloat titleWidth = 0;
