@@ -157,7 +157,7 @@ static void CleanupVideoCacheIfNeeded(BOOL force) {
                 }
 
                 if (removedCount > 0) {
-                    WriteLog(@"视频缓存清理完成: 删除 %lu 个旧文件, 释放 %.1f MB (当前剩余 %.1f MB)",
+                    WriteLog(@"封面缓存清理完成: 删除 %lu 个旧文件, 释放 %.1f MB (当前剩余 %.1f MB)",
                              (unsigned long)removedCount,
                              (double)freedBytes / (1024.0 * 1024.0),
                              (double)totalBytes / (1024.0 * 1024.0));
@@ -1899,15 +1899,15 @@ static void CDCClearVideoCache(void) {
             [gAnimatedArtworkCache removeAllObjects];
             [gNoOfficialVideoSongs removeAllObjects];
         }
-        WriteLog(@"[入口] 已清理视频缓存: %lu 个文件, 释放 %.1f MB, 失败 %lu",
+        WriteLog(@"[入口] 已清理封面缓存: %lu 个文件, 释放 %.1f MB, 失败 %lu",
                  (unsigned long)removed, freedBytes / 1048576.0, (unsigned long)failed);
         if (failed > 0) {
-            CDCShowToast([NSString stringWithFormat:@"缓存清理失败：%lu 个文件删不掉",
+            CDCShowToast([NSString stringWithFormat:@"封面缓存清理失败：%lu 个文件删不掉",
                           (unsigned long)failed], 1);
         } else if (removed == 0) {
-            CDCShowToast(@"缓存已清理（本来就没有缓存）", 0);
+            CDCShowToast(@"封面缓存已清理（本来就没有缓存）", 0);
         } else {
-            CDCShowToast([NSString stringWithFormat:@"缓存已清理，释放 %.1f MB",
+            CDCShowToast([NSString stringWithFormat:@"封面缓存已清理，释放 %.1f MB",
                           freedBytes / 1048576.0], 0);
         }
     });
@@ -2207,7 +2207,7 @@ static void CDCShowEntryMenu(void) {
         NSArray<NSString *> *titles = @[
             enabled ? @"关闭动态封面" : @"开启动态封面",
             @"重新生成当前歌曲封面",
-            @"清理视频缓存",
+            @"清理封面缓存",
             @"查看日志"
         ];
         CGFloat y = pad + 64.0;
