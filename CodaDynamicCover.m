@@ -1982,45 +1982,12 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
     if (!self.button) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
+        // 定案样式（2026-12-27 用户确认）：无玻璃圆底，只留红色星芒；
+        // 按钮本身透明，52x52 热区不变，图标 26pt 居中。
         btn.backgroundColor = [UIColor clearColor];
-        btn.layer.cornerRadius = 26;
         btn.clipsToBounds = NO;
-        btn.layer.borderWidth = 0.5;
-        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
-        btn.layer.shadowColor = [UIColor blackColor].CGColor;
-        btn.layer.shadowOpacity = 0.18;
-        btn.layer.shadowRadius = 8;
-        btn.layer.shadowOffset = CGSizeMake(0, 2);
         btn.accessibilityLabel = @"动态封面入口";
         [btn addTarget:self action:@selector(cdc_tapped) forControlEvents:UIControlEventTouchUpInside];
-
-        // 玻璃底先加，图标后加并显式置顶：
-        // 旧版用 btn setImage + insertSubview:glass atIndex:0，iOS 26 上
-        // UIVisualEffectView(UIGlassEffect) 实际渲染盖住了 UIButton 的 imageView，
-        // 真机只剩纯灰圆圈、白色星芒不可见（2026-12-27 截图）。
-        UIVisualEffect *glassEffect = nil;
-        Class glassClass = NSClassFromString(@"UIGlassEffect");
-        if (glassClass) {
-            glassEffect = [[glassClass alloc] init];
-            @try {
-                [glassEffect setValue:@YES forKey:@"interactive"];
-            } @catch (__unused NSException *e) {}
-        } else {
-            glassEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
-        }
-        UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glassEffect];
-        glassView.contentView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.18];
-        glassView.translatesAutoresizingMaskIntoConstraints = NO;
-        glassView.userInteractionEnabled = NO;
-        glassView.layer.cornerRadius = 26;
-        glassView.clipsToBounds = YES;
-        [btn addSubview:glassView];
-        [NSLayoutConstraint activateConstraints:@[
-            [glassView.topAnchor constraintEqualToAnchor:btn.topAnchor],
-            [glassView.bottomAnchor constraintEqualToAnchor:btn.bottomAnchor],
-            [glassView.leadingAnchor constraintEqualToAnchor:btn.leadingAnchor],
-            [glassView.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor]
-        ]];
 
         UIImage *sparkle = [UIImage systemImageNamed:@"sparkles"
                                    withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]];
@@ -2029,14 +1996,10 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
             UIImageView *iconView = [[UIImageView alloc] initWithImage:
                 [sparkle imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
             iconView.tag = 1001;
-            iconView.tintColor = [UIColor whiteColor];
+            iconView.tintColor = [UIColor colorWithRed:0.91 green:0.23 blue:0.23 alpha:1.0];
             iconView.contentMode = UIViewContentModeScaleAspectFit;
             iconView.userInteractionEnabled = NO;
             iconView.translatesAutoresizingMaskIntoConstraints = NO;
-            iconView.layer.shadowColor = [UIColor blackColor].CGColor;
-            iconView.layer.shadowOpacity = 0.35;
-            iconView.layer.shadowRadius = 2;
-            iconView.layer.shadowOffset = CGSizeMake(0, 1);
             [btn addSubview:iconView];
             [NSLayoutConstraint activateConstraints:@[
                 [iconView.centerXAnchor constraintEqualToAnchor:btn.centerXAnchor],
@@ -2049,7 +2012,7 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
             UILabel *fallback = [[UILabel alloc] init];
             fallback.tag = 1001;
             fallback.text = @"动态";
-            fallback.textColor = [UIColor whiteColor];
+            fallback.textColor = [UIColor colorWithRed:0.91 green:0.23 blue:0.23 alpha:1.0];
             fallback.font = [UIFont boldSystemFontOfSize:15];
             fallback.textAlignment = NSTextAlignmentCenter;
             fallback.userInteractionEnabled = NO;
@@ -2121,7 +2084,7 @@ static void CDCSetupCustomEntry(void) {
         attach();
     }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), attach);
-    WriteLog(@"[入口] 自定义入口已就绪: 探索页右上角液态玻璃按钮 + 长按 3 秒备用");
+    WriteLog(@"[入口] 自定义入口已就绪: 探索页右上角红色星芒按钮 + 长按 3 秒备用");
 }
 
 // rebuild trigger 2026-12-25
