@@ -1812,53 +1812,188 @@ static void CDCClearVideoCache(void) {
     });
 }
 
-static void CDCShowEntryMenu(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *vc = CDCTopViewController();
-        if (!vc) return;
-        BOOL enabled = CDCIsEnabled();
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"动态封面"
-                                                                       message:enabled ? @"当前状态: 已开启" : @"当前状态: 已关闭"
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-        [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"关闭动态封面" : @"开启动态封面"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
+static BOOL CDCLabelOnExplorePage(UILabel *label, UIWindow *window);
+static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *titleWidth,
+                                  UILabel **outLabel, int depth);
+
+#pragma mark - 入口菜单（锚定星芒下方卡片，非 modal，星芒保留）
+
+static UIView *gEntryMenuOverlay = nil;
+static BOOL gEntryMenuOpenedOnExplore = NO;
+
+static void CDCCloseEntryMenu(BOOL animated) {
+    UIView *overlay = gEntryMenuOverlay;
+    if (!overlay) return;
+    gEntryMenuOverlay = nil;
+    if (animated) {
+        [UIView animateWithDuration:0.18 animations:^{
+            overlay.alpha = 0.0;
+        } completion:^(__unused BOOL finished) {
+            [overlay removeFromSuperview];
+        }];
+    } else {
+        [overlay removeFromSuperview];
+    }
+}
+
+// 透明全屏层：点卡片外关闭；星芒区域穿透，让星芒可点（再点关闭菜单）
+@interface CDCEntryMenuOverlay : UIView
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, assign) CGRect sparkleRect;
+@end
+@implementation CDCEntryMenuOverlay
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (CGRectContainsPoint(self.sparkleRect, point)) return nil;
+    return [super hitTest:point withEvent:event];
+}
+@end
+
+@interface CDCEntryMenuTarget : NSObject
+@end
+@implementation CDCEntryMenuTarget
+- (void)cdc_menuAction:(UIButton *)sender {
+    BOOL enabled = CDCIsEnabled();
+    CDCCloseEntryMenu(YES);
+    switch (sender.tag) {
+        case 1:
             CDCSetEnabled(!enabled);
             WriteLog(@"[入口] 动态封面已%@", enabled ? @"关闭" : @"开启");
-            if (!enabled) {
-                CDCRegenerateCurrentCover();
-            }
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"重新生成当前歌曲封面"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
+            if (!enabled) CDCRegenerateCurrentCover();
+            break;
+        case 2:
             CDCRegenerateCurrentCover();
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"清理视频缓存"
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(__unused UIAlertAction *action) {
+            break;
+        case 3:
             CDCClearVideoCache();
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"查看日志"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
+            break;
+        case 4: {
             NSString *log = [NSString stringWithContentsOfFile:LogFilePath() encoding:NSUTF8StringEncoding error:nil] ?: @"暂无日志";
-            if (log.length > 6000) {
-                log = [log substringFromIndex:log.length - 6000];
-            }
+            if (log.length > 6000) log = [log substringFromIndex:log.length - 6000];
             UIAlertController *logAlert = [UIAlertController alertControllerWithTitle:@"CodaCoverLog"
                                                                               message:log
                                                                        preferredStyle:UIAlertControllerStyleAlert];
             [logAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
             [CDCTopViewController() presentViewController:logAlert animated:YES completion:nil];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        if (alert.popoverPresentationController) {
-            alert.popoverPresentationController.sourceView = vc.view;
-            alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(vc.view.bounds), CGRectGetMidY(vc.view.bounds), 1, 1);
-            alert.popoverPresentationController.permittedArrowDirections = 0;
+            break;
         }
-        [vc presentViewController:alert animated:YES completion:nil];
+    }
+}
+- (void)cdc_overlayTapped:(UITapGestureRecognizer *)gr {
+    CDCEntryMenuOverlay *overlay = (CDCEntryMenuOverlay *)gr.view;
+    CGPoint pt = [gr locationInView:overlay];
+    if (!CGRectContainsPoint(overlay.card.frame, pt)) {
+        CDCCloseEntryMenu(YES);
+    }
+}
+@end
+
+static void CDCShowEntryMenu(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gEntryMenuOverlay) {  // 再点星芒/徽章 = 关闭
+            CDCCloseEntryMenu(YES);
+            return;
+        }
+        UIWindow *window = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden || w.alpha <= 0.01 || !w.rootViewController) continue;
+                if (w.windowLevel != UIWindowLevelNormal) continue;
+                if (!window || w.isKeyWindow) window = w;
+            }
+        }
+        if (!window) return;
+        BOOL enabled = CDCIsEnabled();
+        // 记录打开时所在页，切页时 tick 自动关闭（防悬空）
+        // 以搜索框 label 是否在屏内粗判，与 tick 判定同信号
+        {
+            UILabel *found = nil; CGFloat tw = 0;
+            CDCScanExploreSignals(window, window, &tw, &found, 0);
+            gEntryMenuOpenedOnExplore = CDCLabelOnExplorePage(found, window);
+        }
+
+        CGFloat W = window.bounds.size.width;
+        CGFloat safeTop = window.safeAreaInsets.top;
+        CGRect sparkleRect = CGRectMake(W - 68.0, safeTop + 4.0, 52.0, 52.0);
+
+        CDCEntryMenuOverlay *overlay = [[CDCEntryMenuOverlay alloc] initWithFrame:window.bounds];
+        overlay.backgroundColor = [UIColor clearColor];
+        overlay.sparkleRect = sparkleRect;
+        overlay.layer.zPosition = 9998.0;  // 星芒 9999，菜单在其下层但视觉在星芒下方
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        CGFloat cardW = MIN(280.0, W - 32.0);
+        CGFloat cardX = W - 16.0 - cardW;
+        CGFloat cardY = CGRectGetMaxY(sparkleRect) + 6.0;
+        CGFloat pad = 16.0, btnH = 50.0, gap = 10.0;
+        CGFloat cardH = pad + 26.0 + 4.0 + 20.0 + 14.0 + btnH * 4 + gap * 3 + pad;
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(cardX, cardY, cardW, cardH)];
+        card.backgroundColor = [[UIColor systemBackgroundColor] colorWithAlphaComponent:0.96];
+        card.layer.cornerRadius = 24.0;
+        card.layer.shadowColor = [UIColor blackColor].CGColor;
+        card.layer.shadowOpacity = 0.18;
+        card.layer.shadowRadius = 18.0;
+        card.layer.shadowOffset = CGSizeMake(0, 6);
+        overlay.card = card;
+        [overlay addSubview:card];
+
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(pad + 4, pad, cardW - pad * 2 - 8, 26)];
+        title.text = @"动态封面";
+        title.font = [UIFont boldSystemFontOfSize:20];
+        title.textColor = [UIColor labelColor];
+        [card addSubview:title];
+
+        UILabel *status = [[UILabel alloc] initWithFrame:CGRectMake(pad + 4, pad + 30, cardW - pad * 2 - 8, 20)];
+        status.text = enabled ? @"当前状态: 已开启" : @"当前状态: 已关闭";
+        status.font = [UIFont systemFontOfSize:14];
+        status.textColor = [UIColor secondaryLabelColor];
+        [card addSubview:status];
+
+        static CDCEntryMenuTarget *target = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{ target = [[CDCEntryMenuTarget alloc] init]; });
+
+        NSArray<NSString *> *titles = @[
+            enabled ? @"关闭动态封面" : @"开启动态封面",
+            @"重新生成当前歌曲封面",
+            @"清理视频缓存",
+            @"查看日志"
+        ];
+        CGFloat y = pad + 64.0;
+        for (NSInteger i = 0; i < 4; i++) {
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+            btn.frame = CGRectMake(pad, y, cardW - pad * 2, btnH);
+            btn.backgroundColor = [UIColor secondarySystemFillColor];
+            btn.layer.cornerRadius = btnH / 2.0;
+            btn.tag = i + 1;
+            [btn setTitle:titles[i] forState:UIControlStateNormal];
+            [btn setTitleColor:(i == 2 ? [UIColor systemRedColor] : [UIColor labelColor])
+                      forState:UIControlStateNormal];
+            btn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+            [btn addTarget:target action:@selector(cdc_menuAction:)
+          forControlEvents:UIControlEventTouchUpInside];
+            [card addSubview:btn];
+            y += btnH + gap;
+        }
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:target action:@selector(cdc_overlayTapped:)];
+        tap.cancelsTouchesInView = NO;
+        [overlay addGestureRecognizer:tap];
+
+        gEntryMenuOverlay = overlay;
+        [window addSubview:overlay];
+        // 从星芒方向展开
+        overlay.alpha = 0.0;
+        card.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        [UIView animateWithDuration:0.22 delay:0
+             usingSpringWithDamping:0.85 initialSpringVelocity:0.5
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            overlay.alpha = 1.0;
+            card.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        WriteLog(@"[入口] 菜单已打开（锚定星芒下方，星芒保留）");
     });
 }
 
@@ -1966,6 +2101,9 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
         onExplorePage = self.lastOnExplore;
     }
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
+    if (gEntryMenuOverlay && (hasModal || onExplorePage != gEntryMenuOpenedOnExplore)) {
+        CDCCloseEntryMenu(NO);  // 切页/真 modal 时自动关菜单，防悬空
+    }
     if (self.firstTick || onExplorePage != self.lastOnExplore) {
         self.firstTick = NO;
         WriteLog(@"[入口] page=%@ searchField=%d titleWidth=%.1f hasModal=%d sync=displaylink",
