@@ -1084,10 +1084,7 @@ static UIImage *MakeSubjectForegroundImage(UIImage *src, CGSize targetSize) {
         dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
         Class reqCls = NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest");
         Class handlerCls = NSClassFromString(@"VNImageRequestHandler");
-        Class ciImageCls = NSClassFromString(@"CIImage");
-        Class ciFilterCls = NSClassFromString(@"CIFilter");
-        Class ciContextCls = NSClassFromString(@"CIContext");
-        if (!reqCls || !handlerCls || !ciImageCls || !ciContextCls) {
+        if (!reqCls || !handlerCls) {
             WriteLog(@"[3D] 回退中心景深: Vision 类不可用");
             return nil;
         }
@@ -1119,70 +1116,144 @@ static UIImage *MakeSubjectForegroundImage(UIImage *src, CGSize targetSize) {
             WriteLog(@"[3D] 回退中心景深: 蒙版生成失败 err=%@", err.localizedDescription ?: @"none");
             return nil;
         }
+        // 直接读蒙版像素手动合成，不经 CIImage 渲染：
+        // 旧版把蒙版经 CIImage->CGImage 后用 destinationIn 合成，蒙版的
+        // alpha/极性在 CI 渲染后不可靠，真机出现白剪影+黑背景（蒙版本身当前景）。
+        // Vision 实例蒙版极性：255=前景主体，0=背景。
         size_t (*pW)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
         size_t (*pH)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+        size_t (*pBPR)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow");
+        uint32_t (*pFmt)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetPixelFormatType");
+        int32_t (*pLock)(CVPixelBufferRef, uint64_t) = dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
+        int32_t (*pUnlock)(CVPixelBufferRef, uint64_t) = dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
+        void *(*pBase)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
         void (*pRel)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
-        size_t mw = pW ? pW(maskBuf) : 0;
-        size_t mh = pH ? pH(maskBuf) : 0;
-        id ciMask = ((id (*)(id, SEL, CVPixelBufferRef))objc_msgSend)(
-            (id)ciImageCls, NSSelectorFromString(@"imageWithCVPixelBuffer:"), maskBuf);
+        if (!pW || !pH || !pBPR || !pFmt || !pLock || !pUnlock || !pBase) {
+            if (pRel) pRel(maskBuf);
+            WriteLog(@"[3D] 回退中心景深: CoreVideo 符号不可用");
+            return nil;
+        }
+        size_t mw = pW(maskBuf), mh = pH(maskBuf), mbpr = pBPR(maskBuf);
+        uint32_t fmt = pFmt(maskBuf);
+        // OneComponent8='L008'，OneComponent32Float='L00f'
+        BOOL isFloat = (fmt == 0x4C303066);
+        if (mw == 0 || mh == 0 || (fmt != 0x4C303038 && !isFloat)) {
+            if (pRel) pRel(maskBuf);
+            WriteLog(@"[3D] 回退中心景深: 蒙版格式不支持 fmt=0x%x %zux%zu", fmt, mw, mh);
+            return nil;
+        }
+        NSInteger tw = (NSInteger)targetSize.width, th = (NSInteger)targetSize.height;
+        uint8_t *alpha = calloc((size_t)(tw * th), 1);
+        if (!alpha) { if (pRel) pRel(maskBuf); return nil; }
+        pLock(maskBuf, 1 /* kCVPixelBufferLock_ReadOnly */);
+        const uint8_t *mbase = (const uint8_t *)pBase(maskBuf);
+        long long hit = 0;
+        for (NSInteger y = 0; y < th; y++) {
+            size_t sy = (size_t)((double)y * (double)mh / (double)th);
+            if (sy >= mh) sy = mh - 1;
+            for (NSInteger x = 0; x < tw; x++) {
+                size_t sx = (size_t)((double)x * (double)mw / (double)tw);
+                if (sx >= mw) sx = mw - 1;
+                uint8_t v;
+                if (isFloat) {
+                    float fv = ((const float *)(mbase + sy * mbpr))[sx];
+                    if (fv < 0) fv = 0; if (fv > 1) fv = 1;
+                    v = (uint8_t)(fv * 255.0f);
+                } else {
+                    v = mbase[sy * mbpr + sx];
+                }
+                alpha[y * tw + x] = v;
+                if (v > 128) hit++;
+            }
+        }
+        pUnlock(maskBuf, 1);
         if (pRel) pRel(maskBuf);
-        if (!ciMask || mw == 0 || mh == 0) {
-            WriteLog(@"[3D] 回退中心景深: 蒙版转图失败");
-            return nil;
-        }
-        // 蒙版轻微模糊羽化边缘，防抠图锯齿
-        id ciOut = ciMask;
-        if (ciFilterCls) {
-            id blur = ((id (*)(id, SEL, NSString *))objc_msgSend)(
-                (id)ciFilterCls, NSSelectorFromString(@"filterWithName:"), @"CIGaussianBlur");
-            if (blur) {
-                [blur setValue:ciMask forKey:@"inputImage"];
-                [blur setValue:@(2.5) forKey:@"inputRadius"];
-                id blurred = [blur valueForKey:@"outputImage"];
-                if (blurred) ciOut = blurred;
-            }
-        }
-        id ciCtx = ((id (*)(id, SEL, id))objc_msgSend)(
-            (id)ciContextCls, NSSelectorFromString(@"contextWithOptions:"), nil);
-        CGImageRef maskCG = ciCtx ? ((CGImageRef (*)(id, SEL, id, CGRect))objc_msgSend)(
-            ciCtx, NSSelectorFromString(@"createCGImage:fromRect:"), ciOut,
-            CGRectMake(0, 0, (CGFloat)mw, (CGFloat)mh)) : NULL;
-        if (!maskCG) {
-            WriteLog(@"[3D] 回退中心景深: 蒙版渲染失败");
-            return nil;
-        }
-        UIImage *maskImg = [UIImage imageWithCGImage:maskCG];
-        CGImageRelease(maskCG);
-        // 主体覆盖率检查：太小/几乎全屏都不可信，回退
-        CGFloat coverage = 0;
-        {
-            NSInteger sw = 54, sh = 72;
-            CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
-            uint8_t *buf = calloc((size_t)(sw * sh), 1);
-            CGContextRef sctx = CGBitmapContextCreate(buf, sw, sh, 8, sw, gray, kCGImageAlphaNone);
-            if (sctx) {
-                CGContextDrawImage(sctx, CGRectMake(0, 0, sw, sh), maskImg.CGImage);
-                NSInteger hit = 0;
-                for (NSInteger i = 0; i < sw * sh; i++) if (buf[i] > 128) hit++;
-                coverage = (CGFloat)hit / (CGFloat)(sw * sh);
-                CGContextRelease(sctx);
-            }
-            free(buf);
-            CGColorSpaceRelease(gray);
-        }
+        CGFloat coverage = (CGFloat)hit / (CGFloat)(tw * th);
         if (coverage < 0.03 || coverage > 0.85) {
+            free(alpha);
             WriteLog(@"[3D] 回退中心景深: 主体覆盖率异常 %.2f", coverage);
             return nil;
         }
-        // 前景 = 全幅封面 × 蒙版（destinationIn）
-        UIGraphicsBeginImageContextWithOptions(targetSize, NO, 1.0);
-        [full drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
-        CGContextRef ctx = UIGraphicsGetCurrentContext();
-        CGContextSetBlendMode(ctx, kCGBlendModeDestinationIn);
-        [maskImg drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
-        UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
-        UIGraphicsEndImageContext();
+        // 羽化：alpha 两遍盒式模糊（半径 2），防抠图锯齿
+        {
+            uint8_t *tmp = calloc((size_t)(tw * th), 1);
+            if (tmp) {
+                for (NSInteger y = 0; y < th; y++) {
+                    for (NSInteger x = 0; x < tw; x++) {
+                        NSInteger sum = 0, cnt = 0;
+                        for (NSInteger dx = -2; dx <= 2; dx++) {
+                            NSInteger xx = x + dx;
+                            if (xx < 0 || xx >= tw) continue;
+                            sum += alpha[y * tw + xx]; cnt++;
+                        }
+                        tmp[y * tw + x] = (uint8_t)(sum / cnt);
+                    }
+                }
+                for (NSInteger y = 0; y < th; y++) {
+                    for (NSInteger x = 0; x < tw; x++) {
+                        NSInteger sum = 0, cnt = 0;
+                        for (NSInteger dy = -2; dy <= 2; dy++) {
+                            NSInteger yy = y + dy;
+                            if (yy < 0 || yy >= th) continue;
+                            sum += tmp[yy * tw + x]; cnt++;
+                        }
+                        alpha[y * tw + x] = (uint8_t)(sum / cnt);
+                    }
+                }
+                free(tmp);
+            }
+        }
+        // 原图渲染到 RGBA，再逐像素合成：前景 RGB=原图色彩，alpha=蒙版（预乘）
+        uint8_t *coverPx = calloc((size_t)(tw * th * 4), 1);
+        uint8_t *fgPx = calloc((size_t)(tw * th * 4), 1);
+        if (!coverPx || !fgPx) { free(alpha); free(coverPx); free(fgPx); return nil; }
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cctx = CGBitmapContextCreate(coverPx, tw, th, 8, tw * 4, rgb,
+                                                  kCGImageAlphaPremultipliedLast);
+        if (!cctx) {
+            free(alpha); free(coverPx); free(fgPx); CGColorSpaceRelease(rgb);
+            WriteLog(@"[3D] 回退中心景深: 封面像素渲染失败");
+            return nil;
+        }
+        CGContextDrawImage(cctx, CGRectMake(0, 0, tw, th), full.CGImage);
+        CGContextRelease(cctx);
+        double coverSat = 0, fgSat = 0; long long satN = 0, fgN = 0;
+        for (NSInteger i = 0; i < tw * th; i++) {
+            uint8_t r = coverPx[i * 4], g = coverPx[i * 4 + 1], b = coverPx[i * 4 + 2];
+            uint8_t a = alpha[i];
+            fgPx[i * 4]     = (uint8_t)((r * a) / 255);
+            fgPx[i * 4 + 1] = (uint8_t)((g * a) / 255);
+            fgPx[i * 4 + 2] = (uint8_t)((b * a) / 255);
+            fgPx[i * 4 + 3] = a;
+            if ((i % 97) == 0) {
+                int mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+                coverSat += (mx - mn); satN++;
+                if (a > 200) { fgSat += (mx - mn); fgN++; }
+            }
+        }
+        free(alpha); free(coverPx);
+        // 自检：原图有色彩但前景主体近乎无彩（白/黑剪影）= 合成异常，回退
+        double coverSatAvg = satN ? coverSat / satN : 0;
+        double fgSatAvg = fgN ? fgSat / fgN : 0;
+        if (fgN > 20 && coverSatAvg > 25 && fgSatAvg < 8) {
+            free(fgPx); CGColorSpaceRelease(rgb);
+            WriteLog(@"[3D] 回退中心景深: 前景色彩自检异常 coverSat=%.0f fgSat=%.0f", coverSatAvg, fgSatAvg);
+            return nil;
+        }
+        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, fgPx, (size_t)(tw * th * 4), NULL);
+        CGImageRef fgCG = prov ? CGImageCreate(tw, th, 8, 32, tw * 4, rgb,
+                                               kCGImageAlphaPremultipliedLast,
+                                               prov, NULL, NO, kCGRenderingIntentDefault) : NULL;
+        if (prov) CGDataProviderRelease(prov);
+        CGColorSpaceRelease(rgb);
+        if (!fgCG) {
+            free(fgPx);
+            WriteLog(@"[3D] 回退中心景深: 前景图创建失败");
+            return nil;
+        }
+        UIImage *out = [UIImage imageWithCGImage:fgCG];
+        CGImageRelease(fgCG);
+        // fgPx 由 CGImage 数据提供者引用，进程内常驻小块内存不释放，避免悬空
         WriteLog(@"[3D] 主体分割成功 coverage=%.2f", coverage);
         return out;
     } @catch (NSException *e) {
@@ -1587,7 +1658,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
     // 3D 缓存与视频模式分开命名，避免串缓存
     NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:
-        [NSString stringWithFormat:is3D ? @"%@_v2_3d_fx_3x4.mp4" : @"%@_v4_fx_3x4.mp4", cacheKey]];
+        [NSString stringWithFormat:is3D ? @"%@_v3_3d_fx_3x4.mp4" : @"%@_v4_fx_3x4.mp4", cacheKey]];
 
     if (is3D) {
         // 3D 模式：不用视频，跳过官方视频查询/下载，静态封面直接生成景深动效
@@ -2103,7 +2174,7 @@ static void CDCRegenerateCurrentCoverToast(BOOL showToast, NSString *initialToas
     NSString *cacheKey = MD5Hex(songKey);
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *suffixes = CDCIs3DMode()
-        ? @[@"_v2_3d_fx_3x4.mp4", @"_v1_3d_fx_3x4.mp4"]
+        ? @[@"_v3_3d_fx_3x4.mp4", @"_v2_3d_fx_3x4.mp4", @"_v1_3d_fx_3x4.mp4"]
         : @[@"_3x4.mp4", @"_v4_fx_3x4.mp4", @"_raw.mp4"];
     for (NSString *suffix in suffixes) {
         NSString *path = [CacheDirectoryPath() stringByAppendingPathComponent:[cacheKey stringByAppendingString:suffix]];
