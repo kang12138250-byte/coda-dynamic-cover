@@ -1356,12 +1356,12 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
     });
 }
 
-static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen);
+static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen, void (^completion)(BOOL success, NSString *reason));
 static void CDCSetupCustomEntry(void);
 
 #pragma mark - 主流程调度
 
-static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
+static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen, void (^completion)(BOOL success, NSString *reason)) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
     NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v4_fx_3x4.mp4", cacheKey]];
@@ -1377,6 +1377,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
                 [gInFlightSongs removeObject:songKey];
             }
             InjectAnimatedArtworkIntoCenter(animated, gen);
+            if (completion) completion(YES, nil);
             return;
         }
     }
@@ -1416,6 +1417,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
                             [gInFlightSongs removeObject:songKey];
                         }
                         InjectAnimatedArtworkIntoCenter(animated, gen);
+                        if (completion) completion(YES, nil);
                         return;
                     }
                 }
@@ -1450,6 +1452,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
                     [gInFlightSongs removeObject:songKey];
                 }
                 InjectAnimatedArtworkIntoCenter(animated, gen);
+                if (completion) completion(YES, nil);
                 return;
             }
         }
@@ -1461,6 +1464,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
         [gInFlightSongs removeObject:songKey];
     }
+    if (completion) completion(NO, staticCover ? @"动效生成失败" : @"无可用封面");
 }
 
 #pragma mark - Hook MPNowPlayingInfoCenter
@@ -1537,7 +1541,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
         } @catch (__unused NSException *e) {}
 
         dispatch_async(gWorkQueue, ^{
-            ProcessCoverForSong(songName, artistName, album, songKey, staticCover, activeGen);
+            ProcessCoverForSong(songName, artistName, album, songKey, staticCover, activeGen, nil);
         });
     }
 }
@@ -1725,13 +1729,98 @@ static void CDCShowAutoHideFloatingBadge(void (^onTap)(void)) {
 
 #pragma mark - 自定义入口（长按 -> 徽章 -> 菜单）
 
-static void CDCRegenerateCurrentCover(void) {
+
+#pragma mark - 操作结果提示（toast）
+// 自绘小圆角卡片：顶部居中、图标+文案、约1.8s自动消失、不挡触摸；新提示替换旧提示。
+static UIView *gToastView = nil;
+static NSUInteger gToastGeneration = 0;
+// kind: 0=成功(checkmark) 1=失败(xmark) 2=进行中(arrow.triangle.2.circlepath)
+static void CDCShowToast(NSString *message, NSInteger kind) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden || w.alpha <= 0.01 || !w.rootViewController) continue;
+                if (w.windowLevel != UIWindowLevelNormal) continue;
+                if (!window || w.isKeyWindow) window = w;
+            }
+        }
+        if (!window) return;
+        [gToastView removeFromSuperview];
+        NSUInteger gen = ++gToastGeneration;
+
+        UILabel *label = [[UILabel alloc] init];
+        label.text = message;
+        label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        label.textColor = [UIColor whiteColor];
+        label.numberOfLines = 2;
+        CGFloat maxTextW = window.bounds.size.width - 120.0;
+        CGSize textSize = [label sizeThatFits:CGSizeMake(maxTextW, 60.0)];
+
+        CGFloat iconSize = 20.0, padX = 16.0, gap = 8.0;
+        CGFloat toastW = padX * 2 + iconSize + gap + textSize.width;
+        CGFloat toastH = MAX(44.0, textSize.height + 20.0);
+        CGFloat toastX = (window.bounds.size.width - toastW) / 2.0;
+        CGFloat toastY = window.safeAreaInsets.top + 12.0;
+
+        UIView *toast = [[UIView alloc] initWithFrame:CGRectMake(toastX, toastY, toastW, toastH)];
+        toast.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.82];
+        toast.layer.cornerRadius = toastH / 2.0;
+        toast.layer.shadowColor = [UIColor blackColor].CGColor;
+        toast.layer.shadowOpacity = 0.25;
+        toast.layer.shadowRadius = 12.0;
+        toast.layer.shadowOffset = CGSizeMake(0, 4);
+        toast.userInteractionEnabled = NO;
+        toast.layer.zPosition = 10000.0;  // 高于星芒 9999 / 菜单 9998
+
+        NSString *symbol = kind == 0 ? @"checkmark.circle.fill"
+                         : kind == 1 ? @"xmark.circle.fill"
+                                     : @"arrow.triangle.2.circlepath";
+        UIImage *icon = [UIImage systemImageNamed:symbol];
+        UIImageView *iconView = [[UIImageView alloc] initWithImage:
+            [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iconView.tintColor = kind == 0 ? [UIColor systemGreenColor]
+                           : kind == 1 ? [UIColor systemRedColor]
+                                       : [UIColor whiteColor];
+        iconView.frame = CGRectMake(padX, (toastH - iconSize) / 2.0, iconSize, iconSize);
+        iconView.contentMode = UIViewContentModeScaleAspectFit;
+        [toast addSubview:iconView];
+
+        label.frame = CGRectMake(padX + iconSize + gap, (toastH - textSize.height) / 2.0,
+                                 textSize.width, textSize.height);
+        [toast addSubview:label];
+
+        gToastView = toast;
+        toast.alpha = 0.0;
+        toast.transform = CGAffineTransformMakeTranslation(0, -8.0);
+        [window addSubview:toast];
+        [UIView animateWithDuration:0.22 animations:^{
+            toast.alpha = 1.0;
+            toast.transform = CGAffineTransformIdentity;
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (gen != gToastGeneration) return;  // 已被新提示替换
+            [UIView animateWithDuration:0.25 animations:^{
+                toast.alpha = 0.0;
+            } completion:^(__unused BOOL finished) {
+                [toast removeFromSuperview];
+                if (gToastView == toast) gToastView = nil;
+            }];
+        });
+        WriteLog(@"[入口] toast: %@", message);
+    });
+}
+
+static void CDCRegenerateCurrentCover(BOOL showToast) {
     NSDictionary *info = nil;
     @synchronized(gStateLock) {
         info = [gLastNowPlayingInfo copy];
     }
     if (!info) {
         WriteLog(@"[入口] 重新生成失败: 还没有播放信息");
+        if (showToast) CDCShowToast(@"重新生成失败：还没有播放信息", 1);
         return;
     }
     NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyTitle] : @"";
@@ -1746,6 +1835,7 @@ static void CDCRegenerateCurrentCover(void) {
     }
     if (songName.length == 0) {
         WriteLog(@"[入口] 重新生成失败: 当前歌曲信息为空");
+        if (showToast) CDCShowToast(@"重新生成失败：当前歌曲信息为空", 1);
         return;
     }
     NSString *songKey = [NSString stringWithFormat:@"%@|%@", songName, artistName ?: @""];
@@ -1771,8 +1861,20 @@ static void CDCRegenerateCurrentCover(void) {
         }
     } @catch (__unused NSException *e) {}
     WriteLog(@"[入口] 重新生成当前封面: %@", songKey);
+    if (showToast) CDCShowToast(@"正在重新生成封面…", 2);
+    void (^done)(BOOL, NSString *) = nil;
+    if (showToast) {
+        done = ^(BOOL success, NSString *reason) {
+            if (success) {
+                CDCShowToast(@"封面已重新生成", 0);
+            } else {
+                CDCShowToast([NSString stringWithFormat:@"重新生成失败：%@",
+                              reason.length ? reason : @"未知原因"], 1);
+            }
+        };
+    }
     dispatch_async(gWorkQueue, ^{
-        ProcessCoverForSong(songName, artistName, album, songKey, staticCover, gen);
+        ProcessCoverForSong(songName, artistName, album, songKey, staticCover, gen, done);
     });
 }
 
@@ -1780,17 +1882,34 @@ static void CDCClearVideoCache(void) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *dir = CacheDirectoryPath();
-        NSUInteger removed = 0;
+        NSUInteger removed = 0, failed = 0;
+        unsigned long long freedBytes = 0;
         for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
-            if ([name hasSuffix:@".mp4"] && [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil]) {
+            if (![name hasSuffix:@".mp4"]) continue;
+            NSString *path = [dir stringByAppendingPathComponent:name];
+            unsigned long long size = [[fm attributesOfItemAtPath:path error:nil] fileSize];
+            if ([fm removeItemAtPath:path error:nil]) {
                 removed++;
+                freedBytes += size;
+            } else {
+                failed++;
             }
         }
         @synchronized(gStateLock) {
             [gAnimatedArtworkCache removeAllObjects];
             [gNoOfficialVideoSongs removeAllObjects];
         }
-        WriteLog(@"[入口] 已清理视频缓存: %lu 个文件", (unsigned long)removed);
+        WriteLog(@"[入口] 已清理视频缓存: %lu 个文件, 释放 %.1f MB, 失败 %lu",
+                 (unsigned long)removed, freedBytes / 1048576.0, (unsigned long)failed);
+        if (failed > 0) {
+            CDCShowToast([NSString stringWithFormat:@"缓存清理失败：%lu 个文件删不掉",
+                          (unsigned long)failed], 1);
+        } else if (removed == 0) {
+            CDCShowToast(@"缓存已清理（本来就没有缓存）", 0);
+        } else {
+            CDCShowToast([NSString stringWithFormat:@"缓存已清理，释放 %.1f MB",
+                          freedBytes / 1048576.0], 0);
+        }
     });
 }
 
@@ -1996,10 +2115,11 @@ static void CDCShowLogOverlay(void) {
         case 1:
             CDCSetEnabled(!enabled);
             WriteLog(@"[入口] 动态封面已%@", enabled ? @"关闭" : @"开启");
-            if (!enabled) CDCRegenerateCurrentCover();
+            CDCShowToast(enabled ? @"动态封面已关闭" : @"动态封面已开启", 0);
+            if (!enabled) CDCRegenerateCurrentCover(NO);
             break;
         case 2:
-            CDCRegenerateCurrentCover();
+            CDCRegenerateCurrentCover(YES);
             break;
         case 3:
             CDCClearVideoCache();
