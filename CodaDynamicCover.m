@@ -1864,7 +1864,12 @@ static void CDCShowEntryMenu(void) {
 
 @interface CDCFixedEntryHelper : NSObject
 @property (nonatomic, strong) UIButton *button;
-@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, weak) UILabel *searchLabel;   // 缓存的探索页搜索框占位 label
+@property (nonatomic, assign) BOOL lastOnExplore;
+@property (nonatomic, assign) BOOL firstTick;
+@property (nonatomic, assign) NSInteger frameCount;
+@property (nonatomic, assign) NSInteger lastFullScanFrame;
 - (void)cdc_tick;
 - (void)cdc_tapped;
 @end
@@ -1873,28 +1878,51 @@ static void CDCShowEntryMenu(void) {
 // 探索页独有搜索框占位文本「搜索歌曲、歌手、专辑、歌单」(UITextFieldLabel, y≈146)；
 // 推荐/音乐库均无。SwiftUI 标题与无障碍树无信号（page=(nil) ax=(none)），不再使用。
 // 标题控件宽度仅作辅助日志：探索/推荐=34(2字)，音乐库=50.66(3字)。
-static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *titleWidth, int depth) {
+static BOOL CDCLabelOnExplorePage(UILabel *label, UIWindow *window) {
+    if (!label || label.window != window) return NO;
+    // 祖先链任一 hidden / alpha≈0 都算不在当前页（切页淡出时即时生效）
+    CGFloat effAlpha = 1.0;
+    for (UIView *v = label; v; v = v.superview) {
+        if (v.hidden) return NO;
+        effAlpha *= v.alpha;
+        if (v == window) break;
+    }
+    if (effAlpha <= 0.5) return NO;  // 淡入淡出在中点切换，两向同步
+    CGRect f = [label convertRect:label.bounds toView:window];
+    CGFloat cx = CGRectGetMidX(f);
+    // 中心点进屏才算在探索页：滑入/滑出都在动画中点切换，与页面同步；
+    // 离屏缓存页的 label 中心在屏外，不误判。
+    return cx > 0 && cx < window.bounds.size.width &&
+           f.origin.y > 80 && f.origin.y < 320;
+}
+
+static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *titleWidth,
+                                  UILabel **outLabel, int depth) {
     if (!view || depth > 30) return NO;
-    BOOL found = NO;
-    NSString *cls = NSStringFromClass([view class]);
-    if ([cls isEqualToString:@"_UINavigationBarTitleControl"] && titleWidth) {
+    if (*outLabel && CDCLabelOnExplorePage(*outLabel, window) &&
+        titleWidth && *titleWidth > 0) return YES;  // 已齐，早退
+    if (view.hidden || view.alpha <= 0.05) return NO;            // 隐藏子树不找
+    static Class titleClass = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ titleClass = NSClassFromString(@"_UINavigationBarTitleControl"); });
+    if (titleClass && [view isKindOfClass:titleClass] && titleWidth && *titleWidth == 0) {
         CGRect f = [view convertRect:view.bounds toView:window];
         if (f.origin.y < 140) *titleWidth = f.size.width;
     }
-    if ([view isKindOfClass:[UILabel class]] && !view.hidden && view.alpha > 0.05) {
+    if (!*outLabel && [view isKindOfClass:[UILabel class]]) {
         NSString *text = ((UILabel *)view).text;
         if ([text containsString:@"搜索歌曲"] && [text containsString:@"歌手"]) {
-            CGRect f = [view convertRect:view.bounds toView:window];
-            // 必须在屏内顶部区域，排除 TabView 缓存的离屏页
-            if (CGRectIntersectsRect(f, window.bounds) &&
-                f.origin.y > 80 && f.origin.y < 320 &&
-                f.origin.x > -20 && f.origin.x < window.bounds.size.width) {
-                found = YES;
+            if (!*outLabel || (!CDCLabelOnExplorePage(*outLabel, window) &&
+                               CDCLabelOnExplorePage((UILabel *)view, window))) {
+                *outLabel = (UILabel *)view;
             }
         }
     }
+    BOOL found = (*outLabel != nil);
     for (UIView *sub in view.subviews) {
-        if (CDCScanExploreSignals(sub, window, titleWidth, depth + 1)) found = YES;
+        if (CDCScanExploreSignals(sub, window, titleWidth, outLabel, depth + 1)) found = YES;
+        if (*outLabel && CDCLabelOnExplorePage(*outLabel, window) &&
+            titleWidth && *titleWidth > 0) break;
     }
     return found;
 }
@@ -1916,18 +1944,35 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
     }
     if (!window) return;
 
+    self.frameCount++;
     CGFloat titleWidth = 0;
-    BOOL onExplorePage = CDCScanExploreSignals(window, window, &titleWidth, 0);
+    BOOL onExplorePage = NO;
+    UILabel *cached = self.searchLabel;
+    if (cached && cached.window == window &&
+        [cached.text containsString:@"搜索歌曲"] &&
+        (CDCLabelOnExplorePage(cached, window) ||
+         self.frameCount - self.lastFullScanFrame < 120)) {
+        // 快路径：只查缓存 label 的位置/可见性，每帧执行，零全树扫描；
+        // 判为非探索页时每 2s 全树复核一次，防缓存 label 失效/重复实例
+        onExplorePage = CDCLabelOnExplorePage(cached, window);
+    } else if (self.frameCount - self.lastFullScanFrame >= 6) {
+        // 慢路径：label 失效/被销毁时才全树重扫，限频约 0.1s 一次
+        self.lastFullScanFrame = self.frameCount;
+        UILabel *foundLabel = nil;
+        CDCScanExploreSignals(window, window, &titleWidth, &foundLabel, 0);
+        self.searchLabel = foundLabel;
+        onExplorePage = CDCLabelOnExplorePage(foundLabel, window);
+    } else {
+        onExplorePage = self.lastOnExplore;
+    }
     BOOL hasModal = window.rootViewController.presentedViewController != nil;
-    static BOOL lastOnExplorePage = NO;
-    static BOOL firstTick = YES;
-    if (firstTick || onExplorePage != lastOnExplorePage) {
-        firstTick = NO;
-        WriteLog(@"[入口] page=%@ searchField=%d titleWidth=%.1f hasModal=%d",
+    if (self.firstTick || onExplorePage != self.lastOnExplore) {
+        self.firstTick = NO;
+        WriteLog(@"[入口] page=%@ searchField=%d titleWidth=%.1f hasModal=%d sync=displaylink",
                  onExplorePage ? @"explore" : @"other",
                  onExplorePage ? 1 : 0, titleWidth, hasModal ? 1 : 0);
     }
-    lastOnExplorePage = onExplorePage;
+    self.lastOnExplore = onExplorePage;
 
     if (hasModal || !onExplorePage) {
         self.button.hidden = YES;
@@ -1984,17 +2029,23 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
         [self.button removeFromSuperview];
         [window addSubview:self.button];
     }
-    self.button.translatesAutoresizingMaskIntoConstraints = YES;
-    self.button.frame = CGRectMake(window.bounds.size.width - 68.0,
-                                   window.safeAreaInsets.top + 4.0,
-                                   52.0, 52.0);
+    CGRect wantFrame = CGRectMake(window.bounds.size.width - 68.0,
+                                  window.safeAreaInsets.top + 4.0,
+                                  52.0, 52.0);
+    BOOL wasHidden = self.button.hidden;
+    if (!CGRectEqualToRect(self.button.frame, wantFrame)) {
+        self.button.translatesAutoresizingMaskIntoConstraints = YES;
+        self.button.frame = wantFrame;
+    }
     self.button.layer.zPosition = 9999.0;
     self.button.alpha = 1.0;
     self.button.hidden = NO;
-    if (self.button.titleLabel) {
-        [self.button bringSubviewToFront:self.button.titleLabel];
+    if (wasHidden || self.frameCount % 60 == 0) {
+        if (self.button.titleLabel) {
+            [self.button bringSubviewToFront:self.button.titleLabel];
+        }
+        [window bringSubviewToFront:self.button];
     }
-    [window bringSubviewToFront:self.button];
 }
 @end
 
@@ -2003,14 +2054,15 @@ static void CDCSetupCustomEntry(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         fixedEntry = [[CDCFixedEntryHelper alloc] init];
+        fixedEntry.firstTick = YES;
     });
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!fixedEntry.timer) {
-            fixedEntry.timer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                                  target:fixedEntry
-                                                                selector:@selector(cdc_tick)
-                                                                userInfo:nil
-                                                                 repeats:YES];
+        if (!fixedEntry.displayLink) {
+            fixedEntry.displayLink = [CADisplayLink displayLinkWithTarget:fixedEntry
+                                                                  selector:@selector(cdc_tick)];
+            // common modes: 切页动画/滚动期间也每帧回调，显隐与页面同步
+            [fixedEntry.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                         forMode:NSRunLoopCommonModes];
         }
         [fixedEntry cdc_tick];
     });
