@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -1865,7 +1864,7 @@ static void CDCShowEntryMenu(void) {
 
 @interface CDCFixedEntryHelper : NSObject
 @property (nonatomic, strong) UIButton *button;
-@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) id displayLink;  // CADisplayLink, 动态查找避免链接 QuartzCore
 @property (nonatomic, weak) UILabel *searchLabel;   // 缓存的探索页搜索框占位 label
 @property (nonatomic, assign) BOOL lastOnExplore;
 @property (nonatomic, assign) BOOL firstTick;
@@ -2059,11 +2058,13 @@ static void CDCSetupCustomEntry(void) {
     });
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!fixedEntry.displayLink) {
-            fixedEntry.displayLink = [CADisplayLink displayLinkWithTarget:fixedEntry
-                                                                  selector:@selector(cdc_tick)];
+            Class dlClass = NSClassFromString(@"CADisplayLink");
+            fixedEntry.displayLink =
+                ((id (*)(id, SEL, id, SEL))objc_msgSend)(dlClass,
+                    @selector(displayLinkWithTarget:selector:), fixedEntry, @selector(cdc_tick));
             // common modes: 切页动画/滚动期间也每帧回调，显隐与页面同步
-            [fixedEntry.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
-                                         forMode:NSRunLoopCommonModes];
+            ((void (*)(id, SEL, id, id))objc_msgSend)(fixedEntry.displayLink,
+                @selector(addToRunLoop:forMode:), [NSRunLoop mainRunLoop], NSRunLoopCommonModes);
         }
         [fixedEntry cdc_tick];
     });
