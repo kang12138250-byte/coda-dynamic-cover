@@ -1982,24 +1982,22 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
     if (!self.button) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
-        UIImage *sparkle = [UIImage systemImageNamed:@"sparkles"
-                                   withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold]];
-        if (sparkle) {
-            [btn setImage:sparkle forState:UIControlStateNormal];
-            btn.tintColor = [UIColor whiteColor];
-        } else {
-            [btn setTitle:@"动态" forState:UIControlStateNormal];
-            [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-            btn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-        }
         btn.backgroundColor = [UIColor clearColor];
         btn.layer.cornerRadius = 26;
-        btn.clipsToBounds = YES;
+        btn.clipsToBounds = NO;
         btn.layer.borderWidth = 0.5;
-        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.18;
+        btn.layer.shadowRadius = 8;
+        btn.layer.shadowOffset = CGSizeMake(0, 2);
         btn.accessibilityLabel = @"动态封面入口";
         [btn addTarget:self action:@selector(cdc_tapped) forControlEvents:UIControlEventTouchUpInside];
 
+        // 玻璃底先加，图标后加并显式置顶：
+        // 旧版用 btn setImage + insertSubview:glass atIndex:0，iOS 26 上
+        // UIVisualEffectView(UIGlassEffect) 实际渲染盖住了 UIButton 的 imageView，
+        // 真机只剩纯灰圆圈、白色星芒不可见（2026-12-27 截图）。
         UIVisualEffect *glassEffect = nil;
         Class glassClass = NSClassFromString(@"UIGlassEffect");
         if (glassClass) {
@@ -2008,21 +2006,61 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
                 [glassEffect setValue:@YES forKey:@"interactive"];
             } @catch (__unused NSException *e) {}
         } else {
-            glassEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+            glassEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
         }
         UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glassEffect];
-        glassView.contentView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.13 alpha:0.45];
+        glassView.contentView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.18];
         glassView.translatesAutoresizingMaskIntoConstraints = NO;
         glassView.userInteractionEnabled = NO;
         glassView.layer.cornerRadius = 26;
         glassView.clipsToBounds = YES;
-        [btn insertSubview:glassView atIndex:0];
+        [btn addSubview:glassView];
         [NSLayoutConstraint activateConstraints:@[
             [glassView.topAnchor constraintEqualToAnchor:btn.topAnchor],
             [glassView.bottomAnchor constraintEqualToAnchor:btn.bottomAnchor],
             [glassView.leadingAnchor constraintEqualToAnchor:btn.leadingAnchor],
             [glassView.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor]
         ]];
+
+        UIImage *sparkle = [UIImage systemImageNamed:@"sparkles"
+                                   withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]];
+        WriteLog(@"[入口] sparkles icon=%@", sparkle ? @"ok" : @"nil");
+        if (sparkle) {
+            UIImageView *iconView = [[UIImageView alloc] initWithImage:
+                [sparkle imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+            iconView.tag = 1001;
+            iconView.tintColor = [UIColor whiteColor];
+            iconView.contentMode = UIViewContentModeScaleAspectFit;
+            iconView.userInteractionEnabled = NO;
+            iconView.translatesAutoresizingMaskIntoConstraints = NO;
+            iconView.layer.shadowColor = [UIColor blackColor].CGColor;
+            iconView.layer.shadowOpacity = 0.35;
+            iconView.layer.shadowRadius = 2;
+            iconView.layer.shadowOffset = CGSizeMake(0, 1);
+            [btn addSubview:iconView];
+            [NSLayoutConstraint activateConstraints:@[
+                [iconView.centerXAnchor constraintEqualToAnchor:btn.centerXAnchor],
+                [iconView.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor],
+                [iconView.widthAnchor constraintEqualToConstant:26],
+                [iconView.heightAnchor constraintEqualToConstant:26]
+            ]];
+            [btn bringSubviewToFront:iconView];
+        } else {
+            UILabel *fallback = [[UILabel alloc] init];
+            fallback.tag = 1001;
+            fallback.text = @"动态";
+            fallback.textColor = [UIColor whiteColor];
+            fallback.font = [UIFont boldSystemFontOfSize:15];
+            fallback.textAlignment = NSTextAlignmentCenter;
+            fallback.userInteractionEnabled = NO;
+            fallback.translatesAutoresizingMaskIntoConstraints = NO;
+            [btn addSubview:fallback];
+            [NSLayoutConstraint activateConstraints:@[
+                [fallback.centerXAnchor constraintEqualToAnchor:btn.centerXAnchor],
+                [fallback.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor]
+            ]];
+            [btn bringSubviewToFront:fallback];
+        }
         self.button = btn;
     }
     if (self.button.superview != window) {
@@ -2041,8 +2079,9 @@ static BOOL CDCScanExploreSignals(UIView *view, UIWindow *window, CGFloat *title
     self.button.alpha = 1.0;
     self.button.hidden = NO;
     if (wasHidden || self.frameCount % 60 == 0) {
-        if (self.button.titleLabel) {
-            [self.button bringSubviewToFront:self.button.titleLabel];
+        UIView *iconView = [self.button viewWithTag:1001];
+        if (iconView) {
+            [self.button bringSubviewToFront:iconView];
         }
         [window bringSubviewToFront:self.button];
     }
