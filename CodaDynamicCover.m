@@ -1401,13 +1401,6 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         ];
         CGFloat vLocs[] = {0.0, 0.62, 1.0};
         vignetteGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)vColors, vLocs);
-        NSArray *sColors = @[
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.16].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
-        ];
-        CGFloat sLocs[] = {0.0, 0.5, 1.0};
-        shimmerGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)sColors, sLocs);
     } else if (style == CodaDynamicStyleCinemaVignette) {
         NSArray *colors = @[
             (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
@@ -1544,14 +1537,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                                                        ((CGFloat)height - fgH) * 0.5 + fgDy,
                                                        fgW, fgH), foregroundImg.CGImage);
                     CGContextRestoreGState(ctx);
-                    // 光泽扫过 + 暗角，增强立体感
-                    if (shimmerGradient && t < 0.75) {
-                        double p = t / 0.75;
-                        CGFloat offset = (CGFloat)(-450.0 + p * 1450.0);
-                        CGContextDrawLinearGradient(ctx, shimmerGradient,
-                            CGPointMake(offset - 160.0, offset - 220.0),
-                            CGPointMake(offset + 160.0, offset + 220.0), 0);
-                    }
+                    // 只留分层视差 + 暗角（用户要求去掉光泽白光）
                     if (vignetteGradient) {
                         CGContextDrawRadialGradient(ctx, vignetteGradient, center, 170.0, center, 470.0,
                                                     kCGGradientDrawsAfterEndLocation);
