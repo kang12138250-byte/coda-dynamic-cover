@@ -37,18 +37,6 @@ static void CDCSetEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"CDCEnabled"];
 }
 
-// 效果模式：NO=视频（官方优先/随机动效，默认），YES=3D（不用视频，静态封面生成景深动效）
-static BOOL CDCIs3DMode(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"CDC3DMode"];
-}
-static void CDCSet3DMode(BOOL is3D) {
-    [[NSUserDefaults standardUserDefaults] setBool:is3D forKey:@"CDC3DMode"];
-}
-// 内存缓存按模式隔离，避免切换后串用另一模式的 artwork
-static NSString *CDCCacheSongKey(NSString *songKey) {
-    return [songKey stringByAppendingString:CDCIs3DMode() ? @"|3d" : @"|video"];
-}
-
 #pragma mark - 日志与路径工具
 
 static NSString *LogFilePath(void) {
@@ -1042,226 +1030,6 @@ static UIImage *MakeFloatingCardImage(UIImage *src, CGFloat cardSize, CGFloat ca
     return out;
 }
 
-// 3D 前景层：全幅清晰封面 + 径向羽化（中心清晰、边缘透明），与模糊背景层合成模拟景深
-// 注：无真抠图（未链接 Vision），是中心清晰区+边缘模糊区的模拟景深
-static UIImage *MakeFeatheredForegroundImage(UIImage *src, CGSize targetSize) {
-    UIImage *full = MakeAspectFillImage(src, targetSize);
-    if (!full) return nil;
-    UIGraphicsBeginImageContextWithOptions(targetSize, NO, 1.0);
-    [full drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    NSArray *colors = @[
-        (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
-        (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
-        (__bridge id)[UIColor colorWithWhite:0.0 alpha:1.0].CGColor
-    ];
-    CGFloat locs[] = {0.0, 0.55, 1.0};
-    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
-    if (grad) {
-        CGContextSetBlendMode(ctx, kCGBlendModeDestinationOut);
-        CGPoint center = CGPointMake(targetSize.width * 0.5, targetSize.height * 0.46);
-        CGFloat outerR = MAX(targetSize.width, targetSize.height) * 0.62;
-        CGContextDrawRadialGradient(ctx, grad, center, 0.0, center, outerR,
-                                    kCGGradientDrawsAfterEndLocation);
-        CGGradientRelease(grad);
-    }
-    CGColorSpaceRelease(cs);
-    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return out;
-}
-
-
-// 3D 主体分割：Vision 前景实例蒙版（动态加载，不链接 Vision 框架）
-// 成功返回主体抠图前景层（透明底）；失败/无主体返回 nil，调用方回退中心景深
-static UIImage *MakeSubjectForegroundImage(UIImage *src, CGSize targetSize) {
-    UIImage *full = MakeAspectFillImage(src, targetSize);
-    if (!full || !full.CGImage) return nil;
-    @try {
-        dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY);
-        dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
-        dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
-        Class reqCls = NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest");
-        Class handlerCls = NSClassFromString(@"VNImageRequestHandler");
-        if (!reqCls || !handlerCls) {
-            WriteLog(@"[3D] 回退中心景深: Vision 类不可用");
-            return nil;
-        }
-        id request = [[reqCls alloc] init];
-        id handler = ((id (*)(id, SEL, CGImageRef, NSDictionary *))objc_msgSend)(
-            [handlerCls alloc], NSSelectorFromString(@"initWithCGImage:options:"), full.CGImage, @{});
-        if (!request || !handler) {
-            WriteLog(@"[3D] 回退中心景深: Vision 请求创建失败");
-            return nil;
-        }
-        NSError *err = nil;
-        BOOL ok = ((BOOL (*)(id, SEL, NSArray *, NSError **))objc_msgSend)(
-            handler, NSSelectorFromString(@"performRequests:error:"), @[request], &err);
-        NSArray *results = ok ? [request valueForKey:@"results"] : nil;
-        id obs = results.firstObject;
-        if (!ok || !obs) {
-            WriteLog(@"[3D] 回退中心景深: Vision 分割无结果 err=%@", err.localizedDescription ?: @"none");
-            return nil;
-        }
-        id instances = [obs valueForKey:@"allInstances"];
-        if (!instances || [instances count] == 0) {
-            WriteLog(@"[3D] 回退中心景深: 未检测到主体");
-            return nil;
-        }
-        CVPixelBufferRef maskBuf = ((CVPixelBufferRef (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            obs, NSSelectorFromString(@"generateScaledMaskForImageForInstances:fromRequestHandler:error:"),
-            instances, handler, &err);
-        if (!maskBuf) {
-            WriteLog(@"[3D] 回退中心景深: 蒙版生成失败 err=%@", err.localizedDescription ?: @"none");
-            return nil;
-        }
-        // 直接读蒙版像素手动合成，不经 CIImage 渲染：
-        // 旧版把蒙版经 CIImage->CGImage 后用 destinationIn 合成，蒙版的
-        // alpha/极性在 CI 渲染后不可靠，真机出现白剪影+黑背景（蒙版本身当前景）。
-        // Vision 实例蒙版极性：255=前景主体，0=背景。
-        size_t (*pW)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
-        size_t (*pH)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
-        size_t (*pBPR)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow");
-        uint32_t (*pFmt)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetPixelFormatType");
-        int32_t (*pLock)(CVPixelBufferRef, uint64_t) = dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
-        int32_t (*pUnlock)(CVPixelBufferRef, uint64_t) = dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
-        void *(*pBase)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
-        void (*pRel)(CVPixelBufferRef) = dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
-        if (!pW || !pH || !pBPR || !pFmt || !pLock || !pUnlock || !pBase) {
-            if (pRel) pRel(maskBuf);
-            WriteLog(@"[3D] 回退中心景深: CoreVideo 符号不可用");
-            return nil;
-        }
-        size_t mw = pW(maskBuf), mh = pH(maskBuf), mbpr = pBPR(maskBuf);
-        uint32_t fmt = pFmt(maskBuf);
-        // OneComponent8='L008'，OneComponent32Float='L00f'
-        BOOL isFloat = (fmt == 0x4C303066);
-        if (mw == 0 || mh == 0 || (fmt != 0x4C303038 && !isFloat)) {
-            if (pRel) pRel(maskBuf);
-            WriteLog(@"[3D] 回退中心景深: 蒙版格式不支持 fmt=0x%x %zux%zu", fmt, mw, mh);
-            return nil;
-        }
-        NSInteger tw = (NSInteger)targetSize.width, th = (NSInteger)targetSize.height;
-        uint8_t *alpha = calloc((size_t)(tw * th), 1);
-        if (!alpha) { if (pRel) pRel(maskBuf); return nil; }
-        pLock(maskBuf, 1 /* kCVPixelBufferLock_ReadOnly */);
-        const uint8_t *mbase = (const uint8_t *)pBase(maskBuf);
-        long long hit = 0;
-        for (NSInteger y = 0; y < th; y++) {
-            size_t sy = (size_t)((double)y * (double)mh / (double)th);
-            if (sy >= mh) sy = mh - 1;
-            for (NSInteger x = 0; x < tw; x++) {
-                size_t sx = (size_t)((double)x * (double)mw / (double)tw);
-                if (sx >= mw) sx = mw - 1;
-                uint8_t v;
-                if (isFloat) {
-                    float fv = ((const float *)(mbase + sy * mbpr))[sx];
-                    if (fv < 0) fv = 0; if (fv > 1) fv = 1;
-                    v = (uint8_t)(fv * 255.0f);
-                } else {
-                    v = mbase[sy * mbpr + sx];
-                }
-                alpha[y * tw + x] = v;
-                if (v > 128) hit++;
-            }
-        }
-        pUnlock(maskBuf, 1);
-        if (pRel) pRel(maskBuf);
-        CGFloat coverage = (CGFloat)hit / (CGFloat)(tw * th);
-        if (coverage < 0.03 || coverage > 0.85) {
-            free(alpha);
-            WriteLog(@"[3D] 回退中心景深: 主体覆盖率异常 %.2f", coverage);
-            return nil;
-        }
-        // 羽化：alpha 两遍盒式模糊（半径 2），防抠图锯齿
-        {
-            uint8_t *tmp = calloc((size_t)(tw * th), 1);
-            if (tmp) {
-                for (NSInteger y = 0; y < th; y++) {
-                    for (NSInteger x = 0; x < tw; x++) {
-                        NSInteger sum = 0, cnt = 0;
-                        for (NSInteger dx = -2; dx <= 2; dx++) {
-                            NSInteger xx = x + dx;
-                            if (xx < 0 || xx >= tw) continue;
-                            sum += alpha[y * tw + xx]; cnt++;
-                        }
-                        tmp[y * tw + x] = (uint8_t)(sum / cnt);
-                    }
-                }
-                for (NSInteger y = 0; y < th; y++) {
-                    for (NSInteger x = 0; x < tw; x++) {
-                        NSInteger sum = 0, cnt = 0;
-                        for (NSInteger dy = -2; dy <= 2; dy++) {
-                            NSInteger yy = y + dy;
-                            if (yy < 0 || yy >= th) continue;
-                            sum += tmp[yy * tw + x]; cnt++;
-                        }
-                        alpha[y * tw + x] = (uint8_t)(sum / cnt);
-                    }
-                }
-                free(tmp);
-            }
-        }
-        // 原图渲染到 RGBA，再逐像素合成：前景 RGB=原图色彩，alpha=蒙版（预乘）
-        uint8_t *coverPx = calloc((size_t)(tw * th * 4), 1);
-        uint8_t *fgPx = calloc((size_t)(tw * th * 4), 1);
-        if (!coverPx || !fgPx) { free(alpha); free(coverPx); free(fgPx); return nil; }
-        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-        CGContextRef cctx = CGBitmapContextCreate(coverPx, tw, th, 8, tw * 4, rgb,
-                                                  kCGImageAlphaPremultipliedLast);
-        if (!cctx) {
-            free(alpha); free(coverPx); free(fgPx); CGColorSpaceRelease(rgb);
-            WriteLog(@"[3D] 回退中心景深: 封面像素渲染失败");
-            return nil;
-        }
-        CGContextDrawImage(cctx, CGRectMake(0, 0, tw, th), full.CGImage);
-        CGContextRelease(cctx);
-        double coverSat = 0, fgSat = 0; long long satN = 0, fgN = 0;
-        for (NSInteger i = 0; i < tw * th; i++) {
-            uint8_t r = coverPx[i * 4], g = coverPx[i * 4 + 1], b = coverPx[i * 4 + 2];
-            uint8_t a = alpha[i];
-            fgPx[i * 4]     = (uint8_t)((r * a) / 255);
-            fgPx[i * 4 + 1] = (uint8_t)((g * a) / 255);
-            fgPx[i * 4 + 2] = (uint8_t)((b * a) / 255);
-            fgPx[i * 4 + 3] = a;
-            if ((i % 97) == 0) {
-                int mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
-                coverSat += (mx - mn); satN++;
-                if (a > 200) { fgSat += (mx - mn); fgN++; }
-            }
-        }
-        free(alpha); free(coverPx);
-        // 自检：原图有色彩但前景主体近乎无彩（白/黑剪影）= 合成异常，回退
-        double coverSatAvg = satN ? coverSat / satN : 0;
-        double fgSatAvg = fgN ? fgSat / fgN : 0;
-        if (fgN > 20 && coverSatAvg > 25 && fgSatAvg < 8) {
-            free(fgPx); CGColorSpaceRelease(rgb);
-            WriteLog(@"[3D] 回退中心景深: 前景色彩自检异常 coverSat=%.0f fgSat=%.0f", coverSatAvg, fgSatAvg);
-            return nil;
-        }
-        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, fgPx, (size_t)(tw * th * 4), NULL);
-        CGImageRef fgCG = prov ? CGImageCreate(tw, th, 8, 32, tw * 4, rgb,
-                                               kCGImageAlphaPremultipliedLast,
-                                               prov, NULL, NO, kCGRenderingIntentDefault) : NULL;
-        if (prov) CGDataProviderRelease(prov);
-        CGColorSpaceRelease(rgb);
-        if (!fgCG) {
-            free(fgPx);
-            WriteLog(@"[3D] 回退中心景深: 前景图创建失败");
-            return nil;
-        }
-        UIImage *out = [UIImage imageWithCGImage:fgCG];
-        CGImageRelease(fgCG);
-        // fgPx 由 CGImage 数据提供者引用，进程内常驻小块内存不释放，避免悬空
-        WriteLog(@"[3D] 主体分割成功 coverage=%.2f", coverage);
-        return out;
-    } @catch (NSException *e) {
-        WriteLog(@"[3D] 回退中心景深: 异常 %@", e.reason ?: e.name);
-        return nil;
-    }
-}
-
 typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
     CodaDynamicStyleBreathing = 0,
     CodaDynamicStylePendulumCard = 1,
@@ -1269,11 +1037,10 @@ typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
     CodaDynamicStyleShimmerSweep = 3,
     CodaDynamicStyleHaloPulse = 4,
     CodaDynamicStylePanoramicPan = 5,
-    CodaDynamicStyleCinemaVignette = 6,
-    CodaDynamicStyleDepth3D = 7
+    CodaDynamicStyleCinemaVignette = 6
 };
 
-static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPath, BOOL force3D) {
+static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPath) {
     if (!coverImage || !coverImage.CGImage || outPath.length == 0) return NO;
 
     static void *cvHandle = NULL;
@@ -1303,8 +1070,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     const NSInteger fps = 30;
     const NSInteger totalFrames = 180;
 
-    CodaDynamicStyle style = force3D ? CodaDynamicStyleDepth3D
-                                     : (CodaDynamicStyle)arc4random_uniform(7);
+    CodaDynamicStyle style = (CodaDynamicStyle)arc4random_uniform(7);
     NSArray<NSString *> *styleNames = @[
         @"呼吸缩放",
         @"微倾摇摆",
@@ -1312,8 +1078,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         @"极光流光",
         @"柔光光晕",
         @"全景平移",
-        @"胶片暗角",
-        @"3D景深"
+        @"胶片暗角"
     ];
     NSString *styleName = styleNames[(NSUInteger)style];
 
@@ -1354,17 +1119,12 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     UIImage *fullCoverImg = nil;
     UIImage *backdropImg = nil;
     UIImage *cardImg = nil;
-    UIImage *foregroundImg = nil;
 
     if (style == CodaDynamicStyleBreathing ||
         style == CodaDynamicStyleShimmerSweep ||
         style == CodaDynamicStylePanoramicPan ||
         style == CodaDynamicStyleCinemaVignette) {
         fullCoverImg = MakeAspectFillImage(coverImage, CGSizeMake(width, height));
-    } else if (style == CodaDynamicStyleDepth3D) {
-        backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
-        foregroundImg = MakeSubjectForegroundImage(coverImage, CGSizeMake(width, height));
-        if (!foregroundImg) foregroundImg = MakeFeatheredForegroundImage(coverImage, CGSizeMake(width, height));
     } else {
         backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
         cardImg = MakeFloatingCardImage(coverImage, 400.0, 480.0);
@@ -1393,14 +1153,6 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         ];
         CGFloat locs[] = {0.0, 0.55, 1.0};
         haloGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)colors, locs);
-    } else if (style == CodaDynamicStyleDepth3D) {
-        NSArray *vColors = @[
-            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
-            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.16].CGColor,
-            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.5].CGColor
-        ];
-        CGFloat vLocs[] = {0.0, 0.62, 1.0};
-        vignetteGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)vColors, vLocs);
     } else if (style == CodaDynamicStyleCinemaVignette) {
         NSArray *colors = @[
             (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
@@ -1514,34 +1266,6 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                         CGFloat outerR = 440.0 + 55.0 * (CGFloat)(1.0 - wave);
                         CGContextDrawRadialGradient(ctx, vignetteGradient, center, 150.0, center, outerR, kCGGradientDrawsAfterEndLocation);
                     }
-                } else if (style == CodaDynamicStyleDepth3D && backdropImg.CGImage && foregroundImg.CGImage) {
-                    // 背景层：放大+模糊，缓慢反向平移
-                    CGFloat bgScale = 1.24;
-                    CGFloat bgW = (CGFloat)width * bgScale;
-                    CGFloat bgH = (CGFloat)height * bgScale;
-                    CGFloat bgDx = (CGFloat)(-15.0 * sin(2.0 * M_PI * t));
-                    CGFloat bgDy = (CGFloat)(-11.0 * cos(2.0 * M_PI * t));
-                    CGContextDrawImage(ctx, CGRectMake(((CGFloat)width - bgW) * 0.5 + bgDx,
-                                                       ((CGFloat)height - bgH) * 0.5 + bgDy,
-                                                       bgW, bgH), backdropImg.CGImage);
-                    // 前景层：羽化清晰区，正向平移+轻微缩放，与背景形成视差（往返运动无缝循环）
-                    CGFloat fgScale = 1.07 + 0.045 * (CGFloat)wave;
-                    CGFloat fgW = (CGFloat)width * fgScale;
-                    CGFloat fgH = (CGFloat)height * fgScale;
-                    CGFloat fgDx = (CGFloat)(26.0 * sin(2.0 * M_PI * t));
-                    CGFloat fgDy = (CGFloat)(17.0 * cos(2.0 * M_PI * t));
-                    CGContextSaveGState(ctx);
-                    CGContextSetShadowWithColor(ctx, CGSizeMake(0, -10), 22.0,
-                                                [UIColor colorWithWhite:0.0 alpha:0.5].CGColor);
-                    CGContextDrawImage(ctx, CGRectMake(((CGFloat)width - fgW) * 0.5 + fgDx,
-                                                       ((CGFloat)height - fgH) * 0.5 + fgDy,
-                                                       fgW, fgH), foregroundImg.CGImage);
-                    CGContextRestoreGState(ctx);
-                    // 只留分层视差 + 暗角（用户要求去掉光泽白光）
-                    if (vignetteGradient) {
-                        CGContextDrawRadialGradient(ctx, vignetteGradient, center, 170.0, center, 470.0,
-                                                    kCGGradientDrawsAfterEndLocation);
-                    }
                 }
                 CGContextRelease(ctx);
             }
@@ -1638,50 +1362,10 @@ static void CDCSetupCustomEntry(void);
 #pragma mark - 主流程调度
 
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen, void (^completion)(BOOL success, NSString *reason)) {
-    BOOL is3D = CDCIs3DMode();
-    NSString *modeSongKey = CDCCacheSongKey(songKey);
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    // 3D 缓存与视频模式分开命名，避免串缓存
     NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:
-        [NSString stringWithFormat:is3D ? @"%@_v3_3d_fx_3x4.mp4" : @"%@_v4_fx_3x4.mp4", cacheKey]];
-
-    if (is3D) {
-        // 3D 模式：不用视频，跳过官方视频查询/下载，静态封面直接生成景深动效
-        if (!staticCover) {
-            WriteLog(@"[3D] 无静态封面，无法生成 3D 效果: %@", songKey);
-            @synchronized(gStateLock) { [gInFlightSongs removeObject:modeSongKey]; }
-            if (completion) completion(NO, @"无静态封面，3D 效果无法生成");
-            return;
-        }
-        BOOL hasFx = [[NSFileManager defaultManager] fileExistsAtPath:fxMp4Path];
-        if (hasFx) {
-            WriteLog(@"[3D] 命中本地 3D 动效缓存");
-            TouchCacheFile(fxMp4Path);
-        } else {
-            hasFx = GenerateRandomDynamicVideoSync(staticCover, fxMp4Path, YES);
-            if (hasFx) {
-                TouchCacheFile(fxMp4Path);
-                CleanupVideoCacheIfNeeded(NO);
-            }
-        }
-        if (hasFx) {
-            UIImage *preview = Extract3x4PreviewImage(fxMp4Path);
-            id animated = BuildAnimatedArtworkWithFile(fxMp4Path, preview);
-            if (animated) {
-                @synchronized(gStateLock) {
-                    gAnimatedArtworkCache[modeSongKey] = animated;
-                    [gInFlightSongs removeObject:modeSongKey];
-                }
-                InjectAnimatedArtworkIntoCenter(animated, gen);
-                if (completion) completion(YES, nil);
-                return;
-            }
-        }
-        @synchronized(gStateLock) { [gInFlightSongs removeObject:modeSongKey]; }
-        if (completion) completion(NO, @"3D 动效生成失败");
-        return;
-    }
+        [NSString stringWithFormat:@"%@_v4_fx_3x4.mp4", cacheKey]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
@@ -1690,8 +1374,8 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
         if (animated) {
             @synchronized(gStateLock) {
-                gAnimatedArtworkCache[modeSongKey] = animated;
-                [gInFlightSongs removeObject:modeSongKey];
+                gAnimatedArtworkCache[songKey] = animated;
+                [gInFlightSongs removeObject:songKey];
             }
             InjectAnimatedArtworkIntoCenter(animated, gen);
             if (completion) completion(YES, nil);
@@ -1730,8 +1414,8 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
                     id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
                     if (animated) {
                         @synchronized(gStateLock) {
-                            gAnimatedArtworkCache[modeSongKey] = animated;
-                            [gInFlightSongs removeObject:modeSongKey];
+                            gAnimatedArtworkCache[songKey] = animated;
+                            [gInFlightSongs removeObject:songKey];
                         }
                         InjectAnimatedArtworkIntoCenter(animated, gen);
                         if (completion) completion(YES, nil);
@@ -1754,7 +1438,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
             WriteLog(@"命中本地随机动效缓存");
             TouchCacheFile(fxMp4Path);
         } else {
-            hasFx = GenerateRandomDynamicVideoSync(staticCover, fxMp4Path, NO);
+            hasFx = GenerateRandomDynamicVideoSync(staticCover, fxMp4Path);
             if (hasFx) {
                 TouchCacheFile(fxMp4Path);
                 CleanupVideoCacheIfNeeded(NO);
@@ -1765,8 +1449,8 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
             id animated = BuildAnimatedArtworkWithFile(fxMp4Path, preview);
             if (animated) {
                 @synchronized(gStateLock) {
-                    gAnimatedArtworkCache[modeSongKey] = animated;
-                    [gInFlightSongs removeObject:modeSongKey];
+                    gAnimatedArtworkCache[songKey] = animated;
+                    [gInFlightSongs removeObject:songKey];
                 }
                 InjectAnimatedArtworkIntoCenter(animated, gen);
                 if (completion) completion(YES, nil);
@@ -1777,9 +1461,9 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
 
     @synchronized(gStateLock) {
         if (staticCover) {
-            gAnimatedArtworkCache[modeSongKey] = [NSNull null];
+            gAnimatedArtworkCache[songKey] = [NSNull null];
         }
-        [gInFlightSongs removeObject:modeSongKey];
+        [gInFlightSongs removeObject:songKey];
     }
     if (completion) completion(NO, staticCover ? @"动效生成失败" : @"无可用封面");
 }
@@ -1835,12 +1519,11 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
         }
         activeGen = gPlaybackGeneration;
 
-        NSString *modeSongKey = CDCCacheSongKey(songKey);
-        id cached = gAnimatedArtworkCache[modeSongKey];
+        id cached = gAnimatedArtworkCache[songKey];
         if (cached && cached != [NSNull null]) {
             modifiedInfo[@"MPNowPlayingInfoProperty3x4AnimatedArtwork"] = cached;
-        } else if (cached == nil && songName.length > 0 && ![gInFlightSongs containsObject:modeSongKey]) {
-            [gInFlightSongs addObject:modeSongKey];
+        } else if (cached == nil && songName.length > 0 && ![gInFlightSongs containsObject:songKey]) {
+            [gInFlightSongs addObject:songKey];
             shouldTriggerAsync = YES;
         }
     }
@@ -2159,18 +1842,18 @@ static void CDCRegenerateCurrentCoverToast(BOOL showToast, NSString *initialToas
     NSString *songKey = [NSString stringWithFormat:@"%@|%@", songName, artistName ?: @""];
     NSString *cacheKey = MD5Hex(songKey);
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *suffixes = CDCIs3DMode()
-        ? @[@"_v3_3d_fx_3x4.mp4", @"_v2_3d_fx_3x4.mp4", @"_v1_3d_fx_3x4.mp4"]
-        : @[@"_3x4.mp4", @"_v4_fx_3x4.mp4", @"_raw.mp4"];
+    // 含已删除的 3D 模式残留缓存后缀，顺带清掉
+    NSArray<NSString *> *suffixes = @[@"_3x4.mp4", @"_v4_fx_3x4.mp4", @"_raw.mp4",
+                                      @"_v3_3d_fx_3x4.mp4", @"_v2_3d_fx_3x4.mp4", @"_v1_3d_fx_3x4.mp4"];
     for (NSString *suffix in suffixes) {
         NSString *path = [CacheDirectoryPath() stringByAppendingPathComponent:[cacheKey stringByAppendingString:suffix]];
         [fm removeItemAtPath:path error:nil];
     }
     NSUInteger gen = 0;
     @synchronized(gStateLock) {
-        [gAnimatedArtworkCache removeObjectForKey:CDCCacheSongKey(songKey)];
+        [gAnimatedArtworkCache removeObjectForKey:songKey];
         [gNoOfficialVideoSongs removeObject:songKey];
-        [gInFlightSongs addObject:CDCCacheSongKey(songKey)];
+        [gInFlightSongs addObject:songKey];
         gPlaybackGeneration++;
         gen = gPlaybackGeneration;
     }
@@ -2181,7 +1864,7 @@ static void CDCRegenerateCurrentCoverToast(BOOL showToast, NSString *initialToas
             staticCover = [artwork imageWithSize:CGSizeMake(720, 720)];
         }
     } @catch (__unused NSException *e) {}
-    WriteLog(@"[入口] 重新生成当前封面: %@（模式=%@）", songKey, CDCIs3DMode() ? @"3D" : @"视频");
+    WriteLog(@"[入口] 重新生成当前封面: %@", songKey);
     if (initialToast.length) CDCShowToast(initialToast, 0);
     else if (showToast) CDCShowToast(@"正在重新生成封面…", 2);
     void (^done)(BOOL, NSString *) = nil;
@@ -2444,21 +2127,13 @@ static void CDCShowLogOverlay(void) {
             CDCShowToast(enabled ? @"动态封面已关闭" : @"动态封面已开启", 0);
             if (!enabled) CDCRegenerateCurrentCover(NO);
             break;
-        case 2: {
-            BOOL to3D = !CDCIs3DMode();
-            CDCSet3DMode(to3D);
-            WriteLog(@"[入口] 效果模式已切换: %@", to3D ? @"3D" : @"视频");
-            // 立即对当前歌曲按新模式重新生成；切换提示作 initialToast，失败再弹原因
-            CDCRegenerateCurrentCoverToast(NO, to3D ? @"已切换到 3D 效果" : @"已切换到视频效果");
-            break;
-        }
-        case 3:
+        case 2:
             CDCRegenerateCurrentCover(YES);
             break;
-        case 4:
+        case 3:
             CDCClearVideoCache();
             break;
-        case 5:
+        case 4:
             CDCShowLogOverlay();
             break;
     }
@@ -2511,7 +2186,7 @@ static void CDCShowEntryMenu(void) {
         CGFloat cardX = W - 16.0 - cardW;
         CGFloat cardY = CGRectGetMaxY(sparkleRect) + 6.0;
         CGFloat pad = 16.0, btnH = 50.0, gap = 10.0;
-        CGFloat cardH = pad + 26.0 + 4.0 + 20.0 + 14.0 + btnH * 5 + gap * 4 + pad;
+        CGFloat cardH = pad + 26.0 + 4.0 + 20.0 + 14.0 + btnH * 4 + gap * 3 + pad;
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(cardX, cardY, cardW, cardH)];
         card.backgroundColor = [[UIColor systemBackgroundColor] colorWithAlphaComponent:0.96];
         card.layer.cornerRadius = 24.0;
@@ -2529,8 +2204,7 @@ static void CDCShowEntryMenu(void) {
         [card addSubview:title];
 
         UILabel *status = [[UILabel alloc] initWithFrame:CGRectMake(pad + 4, pad + 30, cardW - pad * 2 - 8, 20)];
-        status.text = [NSString stringWithFormat:@"当前状态: %@ · %@效果",
-                       enabled ? @"已开启" : @"已关闭", CDCIs3DMode() ? @"3D" : @"视频"];
+        status.text = [NSString stringWithFormat:@"当前状态: %@", enabled ? @"已开启" : @"已关闭"];
         status.font = [UIFont systemFontOfSize:14];
         status.textColor = [UIColor secondaryLabelColor];
         [card addSubview:status];
@@ -2541,20 +2215,19 @@ static void CDCShowEntryMenu(void) {
 
         NSArray<NSString *> *titles = @[
             enabled ? @"关闭动态封面" : @"开启动态封面",
-            CDCIs3DMode() ? @"效果：3D" : @"效果：视频",
             @"重新生成当前歌曲封面",
             @"清理封面缓存",
             @"查看日志"
         ];
         CGFloat y = pad + 64.0;
-        for (NSInteger i = 0; i < 5; i++) {
+        for (NSInteger i = 0; i < 4; i++) {
             UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
             btn.frame = CGRectMake(pad, y, cardW - pad * 2, btnH);
             btn.backgroundColor = [UIColor secondarySystemFillColor];
             btn.layer.cornerRadius = btnH / 2.0;
             btn.tag = i + 1;
             [btn setTitle:titles[i] forState:UIControlStateNormal];
-            [btn setTitleColor:(i == 3 ? [UIColor systemRedColor] : [UIColor labelColor])
+            [btn setTitleColor:(i == 2 ? [UIColor systemRedColor] : [UIColor labelColor])
                       forState:UIControlStateNormal];
             btn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
             [btn addTarget:target action:@selector(cdc_menuAction:)
